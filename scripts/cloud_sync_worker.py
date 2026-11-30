@@ -1581,15 +1581,6 @@ def crawl_portal_and_sitemap(portal):
     except Exception as e:
         print(f"[PORTAL] Fast discovery error for {company}: {e}")
 
-    # 3. Fallback: If 0 jobs found and Crawl4AI available (pure CSR dynamic SPA)
-    if CRAWL4AI_AVAILABLE:
-        try:
-            crawl_jobs = asyncio.run(crawl_portal_with_crawl4ai_async(portal, max_jobs=15))
-            if crawl_jobs:
-                return crawl_jobs
-        except Exception:
-            pass
-
     return []
 
 # ---------------------------------------------------------------------------
