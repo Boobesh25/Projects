@@ -1154,6 +1154,16 @@ def extract_authentic_job_details(url, company_name):
     item_desc = soup.select_one("[itemprop='description'], .job-description, .jobdescription, #job-details")
     if item_desc:
         cand_text = item_desc.get_text(separator="\n").strip()
+        curr = item_desc
+        for _ in range(6):
+            if curr and curr.parent:
+                curr = curr.parent
+                cand_parent = curr.get_text(separator="\n").strip()
+                if len(cand_parent) > len(cand_text) + 400 and any(kw in cand_parent.lower() for kw in [
+                    "responsibilit", "role purpose", "requirement", "qualification", "deliver", "what you"
+                ]):
+                    cand_text = cand_parent
+                    break
         if len(cand_text) >= 250:
             best_text = cand_text
 
@@ -1481,15 +1491,18 @@ def discover_and_extract_portal_jobs(portal, max_jobs=25):
                         if u_clean not in seen_links and any(k in u_clean.lower() for k in [
                             "/job/", "/jobs/", "/position/", "/career/", "/posting/", "/requisition/", "/detail/", "/vacancies/", "/opportunities/", "/roles/"
                         ]):
+                            # Discard foreign country slugs immediately to prioritize India & remote roles
+                            if any(f in u_clean.lower() for f in ["-gbr", "-usa", "-aus", "-deu", "-fra", "-can", "-pol", "-jpn", "/gbr/", "/usa/"]):
+                                continue
                             seen_links.add(u_clean)
                             candidate_links.append(u_clean)
-                            if len(candidate_links) >= max_jobs:
+                            if len(candidate_links) >= 80:
                                 break
-        if len(candidate_links) >= max_jobs:
+        if len(candidate_links) >= 80:
             break
 
     # 2. Portal HTML Link Discovery
-    if len(candidate_links) < max_jobs:
+    if len(candidate_links) < 80:
         portal_html = fetch_url(url, timeout=8)
         if portal_html:
             soup = BeautifulSoup(portal_html, "html.parser")
@@ -1530,7 +1543,7 @@ def discover_and_extract_portal_jobs(portal, max_jobs=25):
                 if is_text_tech or is_url_job:
                     seen_links.add(h_clean)
                     candidate_links.append(h_clean)
-                    if len(candidate_links) >= max_jobs:
+                    if len(candidate_links) >= 80:
                         break
 
     # 3. Extract authentic jobs from candidate links
@@ -1540,6 +1553,8 @@ def discover_and_extract_portal_jobs(portal, max_jobs=25):
             job_data = extract_authentic_job_details(link, company)
             if job_data:
                 extracted_jobs.append(job_data)
+                if len(extracted_jobs) >= max_jobs:
+                    break
         except Exception:
             pass
 
