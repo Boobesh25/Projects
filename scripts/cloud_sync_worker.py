@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import psycopg2
 from psycopg2.extras import DictCursor, execute_values
 import asyncio
+from bs4 import BeautifulSoup, Comment, Tag
 
 try:
     from crawl4ai import AsyncWebCrawler
@@ -327,22 +328,41 @@ def segregate_skills(title, description, existing_skills=None):
     all_skills = list(dict.fromkeys(must_have + nice_to_have))
     return must_have, nice_to_have, all_skills
 
-def parse_exp(text):
+def parse_exp_strict(text):
     if not text:
         return None, None
-    m = re.search(r'(\d+)\s*(?:-|to)\s*(\d+)\s*(?:years?|yrs?)', text, re.I)
-    if m:
-        try:
-            return float(m.group(1)), float(m.group(2))
-        except Exception:
-            pass
-    m2 = re.search(r'(\d+)\+?\s*(?:years?|yrs?)', text, re.I)
-    if m2:
-        try:
-            return float(m2.group(1)), None
-        except Exception:
-            pass
+    t_clean = re.sub(r'(?:founded|delivering|in business|industry leader for|celebrating|served clients for)\s*\d+\s*years', '', text, flags=re.I)
+    
+    # 1. Range: 7 to 10 years / 5-8 years of experience
+    m_range = re.search(r'(?:require|minimum|at least|\b)(\d{1,2})\s*(?:to|-)\s*(\d{1,2})\s*(?:\+)?\s*years(?:\s*of)?(?:\s+[\w-]+){0,3}\s+experience', t_clean, re.I)
+    if m_range:
+        mn, mx = int(m_range.group(1)), int(m_range.group(2))
+        if mn <= 25 and mx <= 30 and mn <= mx:
+            return float(mn), float(mx)
+
+    # 2. Minimum: 5+ years of experience / 5 years experience
+    m_min = re.search(r'(?:require|minimum|at least|\b)(\d{1,2})\+?\s*years(?:\s*of)?(?:\s+[\w-]+){0,3}\s+experience', t_clean, re.I)
+    if m_min:
+        mn = int(m_min.group(1))
+        if mn <= 25:
+            return float(mn), None
+
+    # 3. Standard label: Experience: 5 - 8 Years / Exp: 5+ yrs
+    m_label = re.search(r'(?:experience|exp)[\s:]+(\d{1,2})\s*(?:to|-)\s*(\d{1,2})\s*(?:years|yrs)', t_clean, re.I)
+    if m_label:
+        mn, mx = int(m_label.group(1)), int(m_label.group(2))
+        if mn <= 25 and mx <= 30 and mn <= mx:
+            return float(mn), float(mx)
+
+    m_label_min = re.search(r'(?:experience|exp)[\s:]+(\d{1,2})\+?\s*(?:years|yrs)', t_clean, re.I)
+    if m_label_min:
+        mn = int(m_label_min.group(1))
+        if mn <= 25:
+            return float(mn), None
+
     return None, None
+
+parse_exp = parse_exp_strict
 
 def format_exp_text(min_e, max_e):
     if min_e is not None and max_e is not None and min_e != max_e:
@@ -1018,69 +1038,207 @@ def clean_job_description_markdown(text, title="", company=""):
 # ---------------------------------------------------------------------------
 # CHANNEL C: COMPANY PORTALS & SITEMAPS
 # ---------------------------------------------------------------------------
-def fetch_authentic_job_page_content(url, title, company):
+def extract_authentic_job_details(url, company_name):
     """
-    Crawls target job posting URL to extract genuine JD content:
-    1. If Crawl4AI is available, executes headless browser to render dynamic JS
-       and return clean authentic markdown with boilerplate stripped.
-    2. Fallback to Schema.org JSON-LD (structured data) if Crawl4AI unavailable.
-    3. Returns cleaned text (or None if unavailable/too short).
+    Deterministically extracts authentic job details from a job posting URL.
+    Tier 1: Schema.org JSON-LD (Zero scraping, structured Google Jobs metadata)
+    Tier 2: Microdata ([itemprop='title'], [itemprop='jobLocation'], [itemprop='description'])
+    Tier 3: Universal Link Density & Information Density Scorer
+    Strict Zero-Junk Validation: Rejects cookie notices, theme JSON, <250 chars, or 0 tech skills.
+    Returns structured job dict if all quality gates pass, else None.
     """
-    if CRAWL4AI_AVAILABLE:
+    html_content = fetch_url(url, timeout=10)
+    if not html_content or len(html_content) < 400:
+        return None
+
+    low_html = html_content.lower()
+    if any(b in low_html for b in ["access denied", "attention required! | cloudflare", "please verify you are human"]):
+        return None
+
+    soup = BeautifulSoup(html_content, "html.parser")
+
+    # 1. Check Schema.org JSON-LD (Standard for Google Jobs / enterprise ATS)
+    for s in soup.find_all("script", type="application/ld+json"):
         try:
-            async def _crawl():
-                async with AsyncWebCrawler(headless=True) as crawler:
-                    res = await crawler.arun(url=url, page_timeout=15000)
-                    if res and res.success and res.markdown:
-                        c_md = clean_job_description_markdown(res.markdown.strip(), title, company)
-                        if c_md and len(c_md) >= 250:
-                            return c_md[:3500]
-                return None
-            md_res = asyncio.run(_crawl())
-            if md_res:
-                return md_res
+            raw_str = s.string or ""
+            data = json.loads(raw_str)
+            if isinstance(data, list) and data:
+                data = data[0]
+            if isinstance(data, dict) and data.get("@type") == "JobPosting":
+                title = sanitize_str(data.get("title", ""))
+                desc_html = data.get("description", "")
+                if title and desc_html:
+                    clean_desc = BeautifulSoup(desc_html, "html.parser").get_text(separator="\n").strip()
+                    loc_val = "India"
+                    job_loc = data.get("jobLocation")
+                    if isinstance(job_loc, dict):
+                        addr = job_loc.get("address", {})
+                        if isinstance(addr, dict):
+                            loc_val = addr.get("addressLocality") or addr.get("addressRegion") or addr.get("addressCountry") or "India"
+                        elif isinstance(addr, str):
+                            loc_val = addr
+
+                    is_tech, _ = is_valid_tech_title(title, url)
+                    eligible, work_mode, clean_loc = is_india_eligible(loc_val, title, url)
+                    if is_tech and eligible and len(clean_desc) >= 250:
+                        min_e, max_e = parse_exp_strict(clean_desc + " " + title)
+                        m_s, n_s, all_s = segregate_skills(title, clean_desc)
+                        if all_s:
+                            return {
+                                "job_id": f"LD-{abs(hash(url)) % 100000000}",
+                                "company_name": company_name,
+                                "title": title,
+                                "location": clean_loc,
+                                "work_mode": work_mode,
+                                "url": url,
+                                "min_exp": min_e,
+                                "max_exp": max_e,
+                                "experience_text": format_exp_text(min_e, max_e),
+                                "skills": all_s,
+                                "must_have_skills": m_s,
+                                "nice_to_have_skills": n_s,
+                                "raw_description": clean_desc[:3500],
+                                "source_channel": "Career Page (Schema.org)"
+                            }
         except Exception:
             pass
 
-    try:
-        html_content = fetch_url(url, timeout=8)
-        if not html_content:
-            return None
+    # 2. Decompose HTML noise tags
+    for c in soup.find_all(string=lambda t: isinstance(t, Comment)):
+        c.extract()
 
-        # 1. Check Schema.org JSON-LD
-        for m in re.finditer(r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html_content, re.DOTALL | re.I):
-            try:
-                data = json.loads(m.group(1))
-                if isinstance(data, list) and data:
-                    data = data[0]
-                if isinstance(data, dict) and data.get("@type") == "JobPosting":
-                    desc = data.get("description", "")
-                    if desc:
-                        clean_desc = re.sub(r'<[^>]+>', ' ', desc).strip()
-                        clean_desc = re.sub(r'\s+', ' ', clean_desc)
-                        if len(clean_desc) > 100:
-                            return clean_desc[:3000]
-            except Exception:
-                pass
+    for tag in soup.find_all(["header", "nav", "footer", "aside", "script", "style", "noscript", "iframe", "svg", "button", "form"]):
+        tag.decompose()
 
-        # 2. Check Semantic containers
-        for pattern in [
-            r'<div[^>]*class=["\'][^"\']*(?:job[-_]?desc|job[-_]?detail|posting[-_]?desc|role[-_]?desc)[^"\']*["\'][^>]*>(.*?)</div>',
-            r'<article[^>]*>(.*?)</article>',
-            r'<main[^>]*>(.*?)</main>',
-            r'<div[^>]*id=["\'][^"\']*(?:job[-_]?desc|job[-_]?detail|content)[^"\']*["\'][^>]*>(.*?)</div>'
-        ]:
-            c_match = re.search(pattern, html_content, re.DOTALL | re.I)
-            if c_match:
-                clean_text = re.sub(r'<script[^>]*>.*?</script>', ' ', c_match.group(1), flags=re.DOTALL | re.I)
-                clean_text = re.sub(r'<style[^>]*>.*?</style>', ' ', clean_text, flags=re.DOTALL | re.I)
-                clean_text = re.sub(r'<[^>]+>', ' ', clean_text).strip()
-                clean_text = re.sub(r'\s+', ' ', clean_text)
-                if len(clean_text) > 150:
-                    return clean_text[:3000]
-    except Exception:
-        pass
-    return None
+    for el in soup.find_all(True):
+        if not isinstance(el, Tag) or el.attrs is None:
+            continue
+        classes = el.get("class", [])
+        class_str = (" ".join(classes) if isinstance(classes, list) else str(classes)).lower()
+        id_str = str(el.get("id") or "").lower()
+        if any(noise in class_str or noise in id_str for noise in ["cookie", "modal", "banner", "popup", "gdpr", "onetrust", "language", "dropdown"]):
+            el.decompose()
+
+    # 3. Extract Title
+    resolved_title = ""
+    item_title = soup.select_one("[itemprop='title']")
+    if item_title:
+        resolved_title = sanitize_str(item_title.get_text())
+    if not resolved_title:
+        h1 = soup.find("h1")
+        if h1:
+            resolved_title = sanitize_str(h1.get_text())
+    if not resolved_title:
+        resolved_title, _ = extract_semantic_title_from_url(url, company_name)
+
+    is_tech, _ = is_valid_tech_title(resolved_title, url)
+    if not is_tech:
+        return None
+
+    # 4. Extract Location
+    loc_val = ""
+    item_loc = soup.select_one("[itemprop='jobLocation']")
+    if item_loc:
+        loc_val = sanitize_str(item_loc.get_text())
+    if not loc_val:
+        m_loc = re.search(r'(?:Location|City|Office|Work Location)[:\s]+([^\n\r<]{3,50})', soup.get_text(), re.I)
+        if m_loc:
+            loc_val = sanitize_str(m_loc.group(1))
+
+    eligible, work_mode, clean_loc = is_india_eligible(loc_val, resolved_title, url)
+    if not eligible:
+        return None
+
+    # 5. Extract Body via Microdata or Link Density
+    best_text = ""
+    item_desc = soup.select_one("[itemprop='description'], .job-description, .jobdescription, #job-details")
+    if item_desc:
+        cand_text = item_desc.get_text(separator="\n").strip()
+        if len(cand_text) >= 250:
+            best_text = cand_text
+
+    if not best_text:
+        candidates = soup.find_all(["main", "article", "section", "div"])
+        best_score = -1
+        best_container = None
+        for el in candidates:
+            if not isinstance(el, Tag):
+                continue
+            text = el.get_text(separator="\n").strip()
+            text_len = len(text)
+            if text_len < 250:
+                continue
+
+            link_len = sum(len(a.get_text()) for a in el.find_all("a"))
+            link_density = link_len / text_len if text_len > 0 else 1.0
+
+            if link_density > 0.20:
+                continue
+
+            text_low = text.lower()
+            anchor_matches = sum(1 for kw in [
+                "responsibilit", "requirement", "qualification", "experience", "role summary",
+                "what you'll do", "what you bring", "skills", "key deliverables", "job description"
+            ] if kw in text_low)
+
+            score = (text_len - link_len) * (1.0 - link_density) * (1 + (anchor_matches * 0.5))
+            child_containers = el.find_all(["section", "article", "div"])
+            if len(child_containers) > 20 and text_len > 8000:
+                score *= 0.3
+
+            if score > best_score:
+                best_score = score
+                best_container = el
+
+        if best_container:
+            best_text = best_container.get_text(separator="\n").strip()
+
+    # 6. Strict Validation Gate
+    if not best_text or len(best_text) < 250:
+        return None
+
+    best_text = re.sub(r'\n{3,}', '\n\n', best_text).strip()
+
+    # Filter out residual boilerplate lines
+    lines = [l for l in best_text.split('\n') if not any(bad in l.lower() for bad in [
+        "themeoptions", "cookie", "skip to main content", "accept all", "reject all", "privacy policy"
+    ])]
+    best_text = '\n'.join(lines).strip()
+    if len(best_text) < 250:
+        return None
+
+    has_anchor = any(kw in best_text.lower() for kw in [
+        "responsibilit", "requirement", "qualification", "experience", "skills",
+        "overview", "what you'll do", "about the role", "deliverables", "who we are"
+    ])
+    if not has_anchor:
+        return None
+
+    min_e, max_e = parse_exp_strict(best_text + " " + resolved_title)
+    m_s, n_s, all_s = segregate_skills(resolved_title, best_text)
+    if not all_s:
+        return None
+
+    return {
+        "job_id": f"UNI-{abs(hash(url)) % 100000000}",
+        "company_name": company_name,
+        "title": resolved_title,
+        "location": clean_loc,
+        "work_mode": work_mode,
+        "url": url,
+        "min_exp": min_e,
+        "max_exp": max_e,
+        "experience_text": format_exp_text(min_e, max_e),
+        "skills": all_s,
+        "must_have_skills": m_s,
+        "nice_to_have_skills": n_s,
+        "raw_description": best_text[:3500],
+        "source_channel": "Career Page (Universal)"
+    }
+
+def fetch_authentic_job_page_content(url, title, company):
+    res = extract_authentic_job_details(url, company)
+    return res["raw_description"] if res else None
 
 async def crawl_portal_with_crawl4ai_async(portal, max_jobs=None):
     """
@@ -1288,6 +1446,105 @@ async def crawl_portal_with_crawl4ai_async(portal, max_jobs=None):
 
 # CHANNEL C: COMPANY PORTALS & SITEMAPS
 # ---------------------------------------------------------------------------
+def discover_and_extract_portal_jobs(portal, max_jobs=25):
+    """
+    Rapidly discovers candidate job links from portal sitemaps and HTML,
+    and extracts authentic job records using Schema.org & Universal Density.
+    Runs via lightweight HTTP in 0.2s - 0.4s per page.
+    """
+    company = portal["company_name"]
+    url = portal["career_url"]
+    parsed = urllib.parse.urlparse(url)
+    base_domain = f"{parsed.scheme}://{parsed.netloc}"
+    portal_host = parsed.netloc.lower()
+
+    candidate_links = []
+    seen_links = set()
+
+    # 1. Fast Sitemaps Check
+    candidates_sitemap = [
+        f"{base_domain}/sitemap.xml",
+        f"{base_domain}/sitemap_jobs.xml",
+        f"{url.rstrip('/')}/sitemap.xml"
+    ]
+    for s_url in candidates_sitemap:
+        xml_text = fetch_url(s_url, timeout=5)
+        if xml_text and ("<urlset" in xml_text or "<sitemapindex" in xml_text):
+            sub_sitemaps = re.findall(r'<loc>([^<]+(?:job|career|posting|position)[^<]*\.xml)</loc>', xml_text, re.I)
+            if not sub_sitemaps:
+                sub_sitemaps = [s_url]
+            for target_xml in sub_sitemaps[:3]:
+                sub_text = fetch_url(target_xml, timeout=6) if target_xml != s_url else xml_text
+                if sub_text:
+                    for u in re.findall(r'<loc>([^<]+)</loc>', sub_text):
+                        u_clean = u.strip().split("?")[0].split("#")[0]
+                        if u_clean not in seen_links and any(k in u_clean.lower() for k in [
+                            "/job/", "/jobs/", "/position/", "/career/", "/posting/", "/requisition/", "/detail/", "/vacancies/", "/opportunities/", "/roles/"
+                        ]):
+                            seen_links.add(u_clean)
+                            candidate_links.append(u_clean)
+                            if len(candidate_links) >= max_jobs:
+                                break
+        if len(candidate_links) >= max_jobs:
+            break
+
+    # 2. Portal HTML Link Discovery
+    if len(candidate_links) < max_jobs:
+        portal_html = fetch_url(url, timeout=8)
+        if portal_html:
+            soup = BeautifulSoup(portal_html, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = a["href"].strip()
+                if not href or href.startswith("javascript:") or href.startswith("mailto:") or href.startswith("#"):
+                    continue
+                if href.startswith("//"):
+                    href = f"{parsed.scheme}:{href}"
+                elif href.startswith("/"):
+                    href = f"{base_domain}{href}"
+
+                # Same domain or subdomain check
+                parsed_href = urllib.parse.urlparse(href)
+                if not parsed_href.netloc or (portal_host not in parsed_href.netloc.lower() and parsed.netloc.split(".")[0] not in parsed_href.netloc.lower()):
+                    continue
+
+                # Exclude static assets and legal/auth noise
+                if any(href.lower().endswith(ext) for ext in [".pdf", ".jpg", ".png", ".svg", ".css", ".js"]):
+                    continue
+                if any(noise in href.lower() for noise in ["/login", "/signin", "/sso", "/auth", "/privacy", "/terms", "/cookie", "/about"]):
+                    continue
+
+                h_clean = href.split("#")[0]
+                if h_clean in seen_links or h_clean == url:
+                    continue
+
+                # Criteria A: Anchor text is a tech title
+                link_text = sanitize_str(a.get_text())
+                is_text_tech, _ = is_valid_tech_title(link_text, h_clean) if link_text else (False, "")
+
+                # Criteria B: URL matches job routing pattern
+                is_url_job = any(k in h_clean.lower() for k in [
+                    "/job/", "/jobs/", "/position/", "/posting/", "/requisition/", "/opening/",
+                    "/details/", "/opportunities/", "/vacancies/", "/roles/", "/apply/", "jobid=", "gh_jid=", "jid="
+                ])
+
+                if is_text_tech or is_url_job:
+                    seen_links.add(h_clean)
+                    candidate_links.append(h_clean)
+                    if len(candidate_links) >= max_jobs:
+                        break
+
+    # 3. Extract authentic jobs from candidate links
+    extracted_jobs = []
+    for link in candidate_links:
+        try:
+            job_data = extract_authentic_job_details(link, company)
+            if job_data:
+                extracted_jobs.append(job_data)
+        except Exception:
+            pass
+
+    return extracted_jobs
+
 def crawl_portal_and_sitemap(portal):
     company = portal["company_name"]
     url = portal["career_url"]
@@ -1295,127 +1552,28 @@ def crawl_portal_and_sitemap(portal):
     
     parsed = urllib.parse.urlparse(url)
     slug = parsed.path.strip("/").split("/")[-1] or parsed.netloc.split(".")[0]
-    base_domain = f"{parsed.scheme}://{parsed.netloc}"
     
-    # 1. Try ATS (Greenhouse, Lever, SmartRecruiters, Ashby)
+    # 1. Try ATS Direct APIs (Greenhouse, Lever, SmartRecruiters, Ashby)
     ats_jobs = crawl_ats(slug, company, url, ats)
     if ats_jobs:
         return ats_jobs
 
-    # 2. Non-ATS: Directly invoke Crawl4AI (Zero guessing, zero assumptions!)
+    # 2. Fast Universal Discovery + Density Extraction
+    try:
+        discovered_jobs = discover_and_extract_portal_jobs(portal)
+        if discovered_jobs:
+            return discovered_jobs
+    except Exception as e:
+        print(f"[PORTAL] Fast discovery error for {company}: {e}")
+
+    # 3. Fallback: If 0 jobs found and Crawl4AI available (pure CSR dynamic SPA)
     if CRAWL4AI_AVAILABLE:
         try:
-            crawl_jobs = asyncio.run(crawl_portal_with_crawl4ai_async(portal))
+            crawl_jobs = asyncio.run(crawl_portal_with_crawl4ai_async(portal, max_jobs=15))
             if crawl_jobs:
                 return crawl_jobs
-        except Exception as e:
-            print(f"[CRAWL4AI] Fallback from Crawl4AI for {company}: {e}")
-
-    # 2. Try Sitemaps
-    candidates = [
-        f"{base_domain}/sitemap.xml",
-        f"{base_domain}/sitemap_jobs.xml",
-        f"{url.rstrip('/')}/sitemap.xml"
-    ]
-    seen_urls = set()
-    sitemap_jobs = []
-    for s_url in candidates:
-        xml_text = fetch_url(s_url, timeout=10)
-        if not xml_text or ("<urlset" not in xml_text and "<sitemapindex" not in xml_text):
-            continue
-        sub_sitemaps = re.findall(r'<loc>([^<]+(?:job|career|posting|position)[^<]*\.xml)</loc>', xml_text, re.I)
-        if not sub_sitemaps:
-            sub_sitemaps = [s_url]
-        for target_xml in sub_sitemaps[:3]:
-            sub_text = fetch_url(target_xml, timeout=12) if target_xml != s_url else xml_text
-            if not sub_text:
-                continue
-            for u in re.findall(r'<loc>([^<]+)</loc>', sub_text):
-                u_clean = u.strip()
-                if u_clean in seen_urls:
-                    continue
-                seen_urls.add(u_clean)
-                if any(k in u_clean.lower() for k in ["/job/", "/jobs/", "/position/", "/career/", "/posting/", "/requisition/", "/detail/"]):
-                    clean_title, t_reason = extract_semantic_title_from_url(u_clean, company)
-                    if not clean_title:
-                        continue
-                    is_tech, tech_reason = is_valid_tech_title(clean_title, u_clean)
-                    if not is_tech:
-                        continue
-                    eligible, work_mode, clean_loc = is_india_eligible("", clean_title, u_clean)
-                    if not eligible:
-                        continue
-                    actual_desc = fetch_authentic_job_page_content(u_clean, clean_title, company)
-                    if not actual_desc or len(actual_desc) < 250:
-                        continue
-                    raw_desc = actual_desc
-                    min_e, max_e = parse_exp(raw_desc + " " + clean_title)
-                    m_s, n_s, all_s = segregate_skills(clean_title, raw_desc)
-                    sitemap_jobs.append({
-                        "job_id": f"SM-{abs(hash(u_clean)) % 100000000}",
-                        "company_name": company,
-                        "title": clean_title,
-                        "location": clean_loc,
-                        "work_mode": work_mode,
-                        "url": u_clean,
-                        "min_exp": min_e,
-                        "max_exp": max_e,
-                        "experience_text": format_exp_text(min_e, max_e),
-                        "skills": all_s,
-                        "must_have_skills": m_s,
-                        "nice_to_have_skills": n_s,
-                        "raw_description": raw_desc,
-                        "source_channel": "Career Page (Custom)"
-                    })
-        if sitemap_jobs:
-            return sitemap_jobs
-
-    # 3. Try HTML Link Crawling
-    html_text = fetch_url(url, timeout=10)
-    if html_text:
-        job_links = re.findall(r'href="([^"]*(?:/job/|/jobs/|/position/|/career/|/requisition/|/opening/|detail)[^"]*)"', html_text, re.IGNORECASE)
-        valid_links = []
-        for link in job_links:
-            if link.startswith("//"):
-                link = f"{parsed.scheme}:{link}"
-            elif link.startswith("/"):
-                link = f"{parsed.scheme}://{parsed.netloc}{link}"
-            if link.startswith("http") and link not in valid_links and link != url and not any(link.endswith(ext) for ext in [".pdf", ".jpg", ".png", ".css", ".js"]):
-                valid_links.append(link)
-        html_jobs = []
-        for j_link in valid_links:
-            clean_title, t_reason = extract_semantic_title_from_url(j_link, company)
-            if not clean_title:
-                continue
-            is_tech, tech_reason = is_valid_tech_title(clean_title, j_link)
-            if not is_tech:
-                continue
-            eligible, work_mode, clean_loc = is_india_eligible("", clean_title, j_link)
-            if not eligible:
-                continue
-            actual_desc = fetch_authentic_job_page_content(j_link, clean_title, company)
-            if not actual_desc or len(actual_desc) < 250:
-                continue
-            raw_desc = actual_desc
-            min_e, max_e = parse_exp(raw_desc + " " + clean_title)
-            m_s, n_s, all_s = segregate_skills(clean_title, raw_desc)
-            html_jobs.append({
-                "job_id": f"EXT-{abs(hash(j_link)) % 100000000}",
-                "company_name": company,
-                "title": clean_title,
-                "location": clean_loc,
-                "work_mode": work_mode,
-                "url": j_link,
-                "min_exp": min_e,
-                "max_exp": max_e,
-                "experience_text": format_exp_text(min_e, max_e),
-                "skills": all_s,
-                "must_have_skills": m_s,
-                "nice_to_have_skills": n_s,
-                "raw_description": raw_desc,
-                "source_channel": "Career Page (Custom)"
-            })
-        return html_jobs
+        except Exception:
+            pass
 
     return []
 
@@ -1600,8 +1758,8 @@ def run_full_sync():
     cur.close()
     conn.close()
 
-    worker_threads = 2 if CRAWL4AI_AVAILABLE else 8
-    print(f"\n[CHANNEL B & C] Crawling ALL {len(portals)} Company Portals & ATS APIs ({worker_threads} threads, Crawl4AI={CRAWL4AI_AVAILABLE})...")
+    worker_threads = 8
+    print(f"\n[CHANNEL B & C] Crawling ALL {len(portals)} Company Portals & ATS APIs ({worker_threads} fast concurrent threads)...")
     total_portal_jobs = 0
     buffer = []
     completed = 0
@@ -1618,9 +1776,11 @@ def run_full_sync():
             except Exception:
                 pass
 
-            if len(buffer) >= 50 or completed == len(portals):
+            if len(buffer) >= 10 or completed == len(portals):
                 s = persist_jobs(buffer)
                 total_portal_jobs += s
+                if s > 0:
+                    print(f" [DB] Persisted {s} verified jobs (Total: {total_portal_jobs})", flush=True)
                 buffer = []
                 gc.collect()
 
