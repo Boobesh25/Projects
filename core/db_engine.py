@@ -5,6 +5,8 @@ Provides async SQLAlchemy session factory for PostgreSQL (with SQLite fallback).
 """
 
 import os
+import sys
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
@@ -12,6 +14,28 @@ try:
     from core.db_models import Base
 except ImportError:
     from db_models import Base
+
+def _load_local_dotenv():
+    """Loads root .env for local runtime without overriding explicit env vars or pytest."""
+    if "pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.exists():
+        return
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            key = k.strip()
+            val = v.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        pass
+
+_load_local_dotenv()
 
 RAW_DB_URL = os.getenv("DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:5432/career_portal")
 
@@ -77,6 +101,12 @@ async def init_db():
             _is_initialized = True
     except Exception as e:
         print(f"PostgreSQL not reachable at {DATABASE_URL} ({e}).")
+        allow_fallback = os.getenv("ALLOW_SQLITE_FALLBACK", "").lower() == "true" or "pytest" in sys.modules
+        if not allow_fallback:
+            raise RuntimeError(
+                f"PostgreSQL connection failed at {DATABASE_URL} and local SQLite fallback is disabled. "
+                f"Verify server PostgreSQL connectivity or set ALLOW_SQLITE_FALLBACK=true."
+            ) from e
         db_file = "data/career_portal.db" if os.path.exists("data") else "career_portal.db"
         print(f"Seamlessly falling back to local SQLite database ({db_file})...")
         DATABASE_URL = f"sqlite+aiosqlite:///{db_file}"

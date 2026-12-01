@@ -961,8 +961,8 @@ class CompanyService:
         result = await session.execute(stmt)
         cached_jobs = list(result.scalars().all())
 
-        # If force_refresh is requested, only clear placeholder jobs (OPP- or NO-ROLE-FOUND)
-        # NEVER delete real synced jobs from JobSyncEngine (GH-, LEVER-, LI-, NAUKRI-, EXT-)!
+        # If force_refresh is requested, clear stale placeholder jobs (OPP- or NO-ROLE-FOUND)
+        # NEVER delete real synced jobs from cloud_sync_worker / JobSyncEngine!
         if force_refresh:
             del_stmt = delete(CompanyJob).where(
                 or_(
@@ -972,7 +972,7 @@ class CompanyService:
             )
             await session.execute(del_stmt)
             await session.commit()
-            
+
             stmt = select(CompanyJob).where(
                 CompanyJob.is_active == True,
                 ~CompanyJob.title.ilike("Opportunity at%"),
@@ -982,6 +982,10 @@ class CompanyService:
             )
             result = await session.execute(stmt)
             cached_jobs = list(result.scalars().all())
+
+        # Return synced authentic database records directly without overwriting with local placeholders
+        if len(cached_jobs) > 0:
+            return cached_jobs
 
         seen_companies = set(j.company_name.strip().lower() for j in cached_jobs)
         new_jobs: List[CompanyJob] = list(cached_jobs)

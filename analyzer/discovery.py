@@ -484,18 +484,35 @@ class JobDiscoveryEngine:
         import json
         import psycopg2
 
+        env_db_url = os.environ.get("DATABASE_URL")
+        if not env_db_url:
+            env_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+            if os.path.exists(env_file):
+                try:
+                    with open(env_file, "r", encoding="utf-8") as ef:
+                        for line in ef:
+                            if line.strip().startswith("DATABASE_URL="):
+                                env_db_url = line.strip().split("=", 1)[1].strip().strip('"').strip("'")
+                                break
+                except Exception:
+                    pass
+
         conn_urls = [
             db_url,
-            os.environ.get("DATABASE_URL"),
+            env_db_url,
+            "postgresql://postgres:MySecretPassword123@34.45.43.34:5432/career_portal",
+            "postgresql://postgres:MySecretPassword123@127.0.0.1:5432/career_portal",
             "postgresql://postgres:postgres@localhost:5432/career_portal",
-            "postgresql://postgres:MySecretPassword123@127.0.0.1:5432/career_portal"
         ]
         conn = None
         for u in conn_urls:
             if not u:
                 continue
+            sync_u = u.replace("postgresql+asyncpg://", "postgresql://").replace("postgres+asyncpg://", "postgresql://")
+            if "sqlite" in sync_u:
+                continue
             try:
-                conn = psycopg2.connect(u)
+                conn = psycopg2.connect(sync_u)
                 break
             except Exception:
                 continue
