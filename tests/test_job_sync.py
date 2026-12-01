@@ -319,7 +319,7 @@ def test_career_page_extractor_ats_routing():
         assert "python" in ashby_job.tech_stack or "agentic" in ashby_job.tech_stack
 
 def test_cloud_sync_worker_crawl4ai_dispatch_logic():
-    """Verify cloud_sync_worker checks ATS first, and invokes Crawl4AI for non-ATS portals."""
+    """Verify cloud_sync_worker checks ATS first, and dispatches non-ATS portals to fast universal discovery."""
     from scripts.cloud_sync_worker import crawl_portal_and_sitemap
     from unittest.mock import patch
 
@@ -334,17 +334,17 @@ def test_cloud_sync_worker_crawl4ai_dispatch_logic():
         assert len(res) == 1
         assert mock_ats.called
 
-    # Case 2: Non-ATS portal dispatches to Crawl4AI when available
+    # Case 2: Non-ATS portal dispatches to discover_and_extract_portal_jobs
     custom_portal = {
         "company_name": "CustomTech",
         "career_url": "https://careers.customtech.com",
         "detected_ats": "Custom / In-House"
     }
     with patch("scripts.cloud_sync_worker.crawl_ats", return_value=[]):
-        with patch("scripts.cloud_sync_worker.CRAWL4AI_AVAILABLE", True):
-            with patch("scripts.cloud_sync_worker.crawl_portal_with_crawl4ai_async", return_value=[{"job_id": "CRAWL-1", "title": "AI Developer"}]) as mock_crawl:
-                res = crawl_portal_and_sitemap(custom_portal)
-                assert len(res) == 1
-                assert res[0]["title"] == "AI Developer"
+        with patch("scripts.cloud_sync_worker.discover_and_extract_portal_jobs", return_value=[{"job_id": "UNIV-1", "title": "AI Developer"}]) as mock_discover:
+            res = crawl_portal_and_sitemap(custom_portal)
+            assert len(res) == 1
+            assert mock_discover.called
+            assert res[0]["title"] == "AI Developer"
 
 

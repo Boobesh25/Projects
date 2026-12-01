@@ -26,8 +26,13 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import psycopg2
-from psycopg2.extras import DictCursor, execute_values
+try:
+    import psycopg2
+    from psycopg2.extras import DictCursor, execute_values
+except ImportError:
+    psycopg2 = None
+    DictCursor = None
+    execute_values = None
 import asyncio
 from bs4 import BeautifulSoup, Comment, Tag
 
