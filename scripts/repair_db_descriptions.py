@@ -58,6 +58,9 @@ def repair_database():
         except Exception:
             return row_id, url, None
 
+    cur.execute("SELECT to_regclass('public.analysis_job_results') IS NOT NULL;")
+    has_analysis_table = bool(cur.fetchone()[0])
+
     p1_updated = 0
     p1_deleted = 0
     with ThreadPoolExecutor(max_workers=12) as ex:
@@ -95,7 +98,8 @@ def repair_database():
                 ))
                 p1_updated += 1
             else:
-                cur.execute("DELETE FROM analysis_job_results WHERE job_id = %s;", (row_id,))
+                if has_analysis_table:
+                    cur.execute("DELETE FROM analysis_job_results WHERE job_id = %s;", (row_id,))
                 cur.execute("DELETE FROM company_jobs WHERE id = %s;", (row_id,))
                 p1_deleted += 1
             if (p1_updated + p1_deleted) % 25 == 0:
