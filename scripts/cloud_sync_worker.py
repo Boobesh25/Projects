@@ -1520,10 +1520,14 @@ def discover_and_extract_portal_jobs(portal, max_jobs=25):
                 if not parsed_href.netloc or (portal_host not in parsed_href.netloc.lower() and parsed.netloc.split(".")[0] not in parsed_href.netloc.lower()):
                     continue
 
-                # Exclude static assets and legal/auth noise
+                # Exclude static assets and legal/auth/marketing noise
                 if any(href.lower().endswith(ext) for ext in [".pdf", ".jpg", ".png", ".svg", ".css", ".js"]):
                     continue
-                if any(noise in href.lower() for noise in ["/login", "/signin", "/sso", "/auth", "/privacy", "/terms", "/cookie", "/about"]):
+                if any(noise in href.lower() for noise in [
+                    "/login", "/signin", "/sso", "/auth", "/privacy", "/terms", "/cookie", "/about",
+                    "/service/", "/services/", "/solution/", "/solutions/", "/product/", "/products/",
+                    "/blog/", "/news/", "/press/", "/event/", "/events/", "/case-stud", "/customer"
+                ]):
                     continue
 
                 h_clean = href.split("#")[0]
