@@ -18,6 +18,7 @@ Guarantees:
 import sys
 import os
 import re
+import html
 import time
 import json
 import uuid
@@ -95,6 +96,75 @@ def sanitize_str(val):
     if val is None:
         return ""
     return str(val).replace('\x00', '').replace('\0', '').strip()
+
+def clean_html_fragment(raw_text):
+    """
+    Recursively decodes HTML entities (&lt;p&gt;, &amp;nbsp;) and strips HTML/style tags
+    while preserving readable paragraph spacing and bullet points.
+    """
+    if not raw_text:
+        return ""
+    text = sanitize_str(raw_text)
+    for _ in range(3):
+        unescaped = html.unescape(text)
+        if unescaped == text:
+            break
+        text = unescaped
+
+    # Run BeautifulSoup whenever angle-bracket HTML tags are present
+    for _ in range(2):
+        if "<" in text and ">" in text:
+            try:
+                soup = BeautifulSoup(text, "html.parser")
+                for noise_tag in soup.find_all(["style", "script", "noscript", "svg", "iframe", "img", "button"]):
+                    noise_tag.decompose()
+                for li in soup.find_all("li"):
+                    li_txt = li.get_text(" ", strip=True)
+                    if li_txt:
+                        li.replace_with(f"\n- {li_txt}\n")
+                    else:
+                        li.decompose()
+                for blk in soup.find_all(["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "br", "tr", "section", "article"]):
+                    blk.insert_after("\n")
+                text = soup.get_text()
+            except Exception:
+                text = re.sub(r'<[^>]+>', ' ', text)
+                break
+        else:
+            break
+
+    text = text.replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
+    lines = []
+    for line in text.split("\n"):
+        cleaned_line = re.sub(r'[ \t]{2,}', ' ', line).strip()
+        lines.append(cleaned_line)
+    text = "\n".join(lines)
+    text = re.sub(r'\n{3,}', '\n\n', text).strip()
+    return text
+
+def cap_description(text, limit=15000):
+    """
+    Caps stored job description at a generous ceiling (default 15,000 chars)
+    and trims at a clean sentence or paragraph boundary rather than cutting mid-word.
+    """
+    if not text:
+        return ""
+    text = sanitize_str(text)
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    # Prefer cutting at last newline or sentence boundary within the trailing 25%
+    min_boundary = int(limit * 0.75)
+    last_nl = clipped.rfind("\n")
+    if last_nl >= min_boundary:
+        return clipped[:last_nl].strip()
+    last_dot = max(clipped.rfind(". "), clipped.rfind(".\n"))
+    if last_dot >= min_boundary:
+        return clipped[:last_dot + 1].strip()
+    last_space = clipped.rfind(" ")
+    if last_space >= min_boundary:
+        return clipped[:last_space].strip()
+    return clipped.strip()
 
 def detect_work_mode(text, url=""):
     combined = f"{url} {text}".lower()
@@ -712,8 +782,7 @@ def crawl_linkedin(max_ai_enrich=100):
         if d_html:
             desc_m = re.search(r'<div class="show-more-less-html__markup[^"]*">(.*?)</div>', d_html, re.DOTALL)
             if desc_m:
-                clean_text = re.sub(r'<[^>]+>', ' ', desc_m.group(1)).strip()
-                full_desc = re.sub(r'\s+', ' ', clean_text)
+                full_desc = clean_html_fragment(desc_m.group(1))
             recruiter_m = re.search(r'class="message-the-recruiter__recruiter-name[^"]*">([^<]+)<', d_html)
             if recruiter_m:
                 recruiter_contact = f"Recruiter: {recruiter_m.group(1).strip()}"
@@ -817,8 +886,9 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                             for sec in ["companyDescription", "jobDescription", "qualifications", "additionalInformation"]:
                                 txt = jd_obj.get(sec, {}).get("text", "")
                                 if txt:
-                                    clean_sec = re.sub(r'<[^>]+>', ' ', txt).strip()
-                                    parts.append(clean_sec)
+                                    clean_sec = clean_html_fragment(txt)
+                                    if clean_sec:
+                                        parts.append(clean_sec)
                             raw_desc = "\n\n".join(parts)
                         except Exception:
                             pass
@@ -840,7 +910,7 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                         "skills": all_s,
                         "must_have_skills": m_s,
                         "nice_to_have_skills": n_s,
-                        "raw_description": raw_desc[:3000],
+                        "raw_description": cap_description(raw_desc),
                         "source_channel": "SmartRecruiters"
                     })
                 offset += len(content)
@@ -869,9 +939,9 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                     if not is_tech:
                         continue
                     content = sanitize_str(item.get("content", ""))
-                    if not content or len(content) < 250:
+                    clean_desc = clean_html_fragment(content)
+                    if not clean_desc or len(clean_desc) < 250:
                         continue
-                    clean_desc = re.sub(r'<[^>]+>', ' ', content)[:3500]
                     min_e, max_e = parse_exp(clean_desc + " " + title)
                     m_s, n_s, all_s = segregate_skills(title, clean_desc)
                     jobs.append({
@@ -887,7 +957,7 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                         "skills": all_s,
                         "must_have_skills": m_s,
                         "nice_to_have_skills": n_s,
-                        "raw_description": clean_desc,
+                        "raw_description": cap_description(clean_desc),
                         "source_channel": "Greenhouse"
                     })
             except Exception:
@@ -906,7 +976,7 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                     cats = item.get("categories", {})
                     loc = cats.get("location", "India / Remote")
                     url = item.get("hostedUrl", base_url)
-                    desc = sanitize_str(item.get("descriptionPlain", "") or item.get("description", ""))
+                    desc = clean_html_fragment(item.get("descriptionPlain", "") or item.get("description", ""))
                     if not desc or len(desc) < 250:
                         continue
                     eligible, work_mode, clean_loc = is_india_eligible(loc, title, url)
@@ -930,7 +1000,7 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                         "skills": all_s,
                         "must_have_skills": m_s,
                         "nice_to_have_skills": n_s,
-                        "raw_description": desc[:3000],
+                        "raw_description": cap_description(desc),
                         "source_channel": "Lever"
                     })
             except Exception:
@@ -957,7 +1027,7 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                     desc_html = item.get("descriptionHtml") or item.get("descriptionPlain") or ""
                     if not desc_html:
                         continue
-                    clean_desc = re.sub(r'<[^>]+>', ' ', desc_html).strip()
+                    clean_desc = clean_html_fragment(desc_html)
                     if len(clean_desc) < 250:
                         continue
                     min_e, max_e = parse_exp(clean_desc + " " + title)
@@ -975,7 +1045,7 @@ def crawl_ats(company_slug, company_name, base_url, ats_type):
                         "skills": all_s,
                         "must_have_skills": m_s,
                         "nice_to_have_skills": n_s,
-                        "raw_description": clean_desc[:3000],
+                        "raw_description": cap_description(clean_desc),
                         "source_channel": "Ashby"
                     })
             except Exception:
@@ -1073,7 +1143,7 @@ def extract_authentic_job_details(url, company_name):
                 title = sanitize_str(data.get("title", ""))
                 desc_html = data.get("description", "")
                 if title and desc_html:
-                    clean_desc = BeautifulSoup(desc_html, "html.parser").get_text(separator="\n").strip()
+                    clean_desc = clean_html_fragment(desc_html)
                     loc_val = "India"
                     job_loc = data.get("jobLocation")
                     if isinstance(job_loc, dict):
@@ -1102,7 +1172,7 @@ def extract_authentic_job_details(url, company_name):
                                 "skills": all_s,
                                 "must_have_skills": m_s,
                                 "nice_to_have_skills": n_s,
-                                "raw_description": clean_desc[:3500],
+                                "raw_description": cap_description(clean_desc),
                                 "source_channel": "Career Page (Schema.org)"
                             }
         except Exception:
@@ -1121,7 +1191,14 @@ def extract_authentic_job_details(url, company_name):
         classes = el.get("class", [])
         class_str = (" ".join(classes) if isinstance(classes, list) else str(classes)).lower()
         id_str = str(el.get("id") or "").lower()
-        if any(noise in class_str or noise in id_str for noise in ["cookie", "modal", "banner", "popup", "gdpr", "onetrust", "language", "dropdown"]):
+        role_str = str(el.get("role") or "").lower()
+        if role_str in ["navigation", "banner", "dialog", "complementary", "menu", "menubar"]:
+            el.decompose()
+            continue
+        if any(noise in class_str or noise in id_str for noise in [
+            "cookie", "modal", "banner", "popup", "gdpr", "onetrust",
+            "language", "dropdown", "mega-menu", "megamenu", "navbar", "nav-menu"
+        ]):
             el.decompose()
 
     # 3. Extract Title
@@ -1212,7 +1289,7 @@ def extract_authentic_job_details(url, company_name):
     if not best_text or len(best_text) < 250:
         return None
 
-    best_text = re.sub(r'\n{3,}', '\n\n', best_text).strip()
+    best_text = clean_html_fragment(best_text)
 
     # Filter out residual boilerplate lines
     lines = [l for l in best_text.split('\n') if not any(bad in l.lower() for bad in [
@@ -1247,7 +1324,7 @@ def extract_authentic_job_details(url, company_name):
         "skills": all_s,
         "must_have_skills": m_s,
         "nice_to_have_skills": n_s,
-        "raw_description": best_text[:3500],
+        "raw_description": cap_description(best_text),
         "source_channel": "Career Page (Universal)"
     }
 
@@ -1645,7 +1722,7 @@ def persist_jobs(jobs):
             json.dumps(all_skills),
             json.dumps(m_skills),
             json.dumps(n_skills),
-            sanitize_str(j.get("raw_description", ""))[:2500],
+            cap_description(sanitize_str(j.get("raw_description", "")), 15000),
             now_dt,
             True,
             now_d,

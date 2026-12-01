@@ -36,3 +36,30 @@ def test_get_full_job_description_authentic_ats():
     assert "Authentic full job description" in result
     assert len(result) >= 300
     assert "Feed Notice" not in result
+
+
+def test_worker_clean_html_fragment_and_cap_description():
+    from scripts.cloud_sync_worker import clean_html_fragment, cap_description
+
+    escaped_schema_html = (
+        '&lt;p class=&quot;elementtoproof&quot;&gt;&lt;span&gt;Mission-critical software team.&lt;/span&gt;&lt;/p&gt;'
+        '&lt;style&gt;.foo { color: red; }&lt;/style&gt;&lt;br&gt;'
+        '&lt;p&gt;&lt;strong&gt;Key Responsibilities&lt;/strong&gt;&lt;/p&gt;'
+        '&lt;ul&gt;&lt;li&gt;Build scalable Python APIs&lt;/li&gt;&lt;li&gt;Optimize PostgreSQL clusters&lt;/li&gt;&lt;/ul&gt;'
+    )
+    cleaned = clean_html_fragment(escaped_schema_html)
+    assert "<p" not in cleaned
+    assert "<style" not in cleaned
+    assert "color: red" not in cleaned
+    assert "Mission-critical software team." in cleaned
+    assert "- Build scalable Python APIs" in cleaned
+    assert "- Optimize PostgreSQL clusters" in cleaned
+
+    # Ensure long JD > 2500 chars is NOT cut off at 2500 and respects sentence boundaries at ceiling
+    long_text = ("Build scalable systems using Python, FastAPI, Kubernetes, and PostgreSQL. " * 100).strip()
+    assert len(long_text) > 5000
+    kept = cap_description(long_text, limit=15000)
+    assert kept == long_text
+    capped = cap_description(long_text, limit=4000)
+    assert len(capped) <= 4000
+    assert capped.endswith(".")

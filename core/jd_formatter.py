@@ -23,25 +23,36 @@ class JobDescriptionFormatter:
             return ""
 
         # Step 1: Decode entities (&lt;p&gt; -> <p>, &amp; -> &)
-        text = html.unescape(raw_text)
-        # Double unescape if nested
-        if "&lt;" in text or "&amp;" in text or "&#" in text:
-            text = html.unescape(text)
+        text = raw_text
+        for _ in range(3):
+            unescaped = html.unescape(text)
+            if unescaped == text:
+                break
+            text = unescaped
 
         # Step 2: If HTML markup is present, parse with BeautifulSoup
-        if "<" in text and ">" in text:
-            try:
-                soup = BeautifulSoup(text, "html.parser")
-                # Format unordered lists
-                for li in soup.find_all("li"):
-                    li.replace_with(f"\n- {li.get_text().strip()}")
-                # Add spacing after block elements
-                for tag in soup.find_all(["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "br"]):
-                    tag.insert_after("\n\n")
+        for _ in range(2):
+            if "<" in text and ">" in text:
+                try:
+                    soup = BeautifulSoup(text, "html.parser")
+                    for noise_tag in soup.find_all(["style", "script", "noscript", "svg"]):
+                        noise_tag.decompose()
+                    # Format unordered lists
+                    for li in soup.find_all("li"):
+                        li_txt = li.get_text(" ", strip=True)
+                        if li_txt:
+                            li.replace_with(f"\n- {li_txt}\n")
+                        else:
+                            li.decompose()
+                    # Add spacing after block elements
+                    for tag in soup.find_all(["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "br"]):
+                        tag.insert_after("\n\n")
 
-                text = soup.get_text()
-            except Exception:
-                pass
+                    text = soup.get_text()
+                except Exception:
+                    break
+            else:
+                break
 
         # Step 3: Normalize whitespace and excessive newlines
         lines = [line.rstrip() for line in text.split("\n")]
