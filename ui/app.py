@@ -1321,15 +1321,18 @@ def load_daily_companies(target_count: int = 5000, force_refresh: bool = False):
         url = f"{API_BASE}/api/companies?count={target_count}"
         if force_refresh:
             url += "&refresh=true"
-        r = requests.get(url, headers=get_auth_headers(), timeout=25)
+        r = requests.get(url, headers=get_auth_headers(), timeout=60)
         if r.status_code == 200:
             data = r.json()
             st.session_state.daily_jobs = data.get("jobs", [])
             st.session_state.daily_groups = data.get("available_groups", ["All"])
             st.session_state.daily_companies = data.get("available_companies", [])
             st.session_state.daily_channels = data.get("available_channels", ["All", "Career Page", "LinkedIn", "Naukri"])
-    except Exception:
-        pass
+            st.session_state.companies_load_error = None
+        else:
+            st.session_state.companies_load_error = f"API {r.status_code}: {r.text[:200]}"
+    except Exception as ex:
+        st.session_state.companies_load_error = str(ex)
 
 # -----------------------------------------------------------------------------
 # Component: Deep Analysis & Document Tailoring Workbench (Split-Screen Mode)
@@ -1830,9 +1833,9 @@ def render_login():
 # Main Application Console (High-Density JobRadar Console)
 # -----------------------------------------------------------------------------
 def render_main_dashboard():
-    # Automatically ensure full company catalog is loaded without limits (2,000+ companies)
-    if not st.session_state.daily_jobs or len(st.session_state.daily_companies) < 2000:
-        load_daily_companies(target_count=5000, force_refresh=True)
+    # Automatically load active job catalog once per session without forcing redundant refreshes
+    if not st.session_state.daily_jobs:
+        load_daily_companies(target_count=5000, force_refresh=False)
 
     u_info = st.session_state.user_info or {}
     user_name = u_info.get("display_name", "Candidate")
@@ -2375,7 +2378,7 @@ def render_main_dashboard():
                         "selected_group": selected_grp,
                         "selected_channel": selected_chan if selected_chan != "All Channels" else "All"
                     }
-                    r = requests.post(f"{API_BASE}/api/analyze", json=payload, headers=get_auth_headers(), timeout=35)
+                    r = requests.post(f"{API_BASE}/api/analyze", json=payload, headers=get_auth_headers(), timeout=90)
                     if r.status_code == 200:
                         st.session_state.analysis_results = r.json()
                         st.session_state.nav_selection = "Results & Recommendations"

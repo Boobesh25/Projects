@@ -469,7 +469,13 @@ async def get_daily_companies(
         from analyzer.matcher import JobMatcher
         cand_domain = JobMatcher.detect_role_domain(cand.professional_title, " ".join(cand.verified_skills))
 
-    jobs = await CompanyService.sync_daily_jobs(session, target_count=count, force_refresh=refresh, candidate_domain=cand_domain)
+    jobs = await CompanyService.sync_daily_jobs(
+        session,
+        target_count=count,
+        force_refresh=refresh,
+        candidate_domain=cand_domain,
+        include_description=False
+    )
     groups = sorted(list(set(j.company_group for j in jobs)))
     companies = sorted(list(set(j.company_name for j in jobs)))
 

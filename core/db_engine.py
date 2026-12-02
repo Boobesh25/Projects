@@ -59,7 +59,10 @@ _is_initialized = False
 def get_engine():
     global _engine, DATABASE_URL
     if _engine is None:
-        _engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True)
+        if "sqlite" in DATABASE_URL:
+            _engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True)
+        else:
+            _engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True, pool_recycle=300)
     return _engine
 
 def get_session_factory():

@@ -941,7 +941,14 @@ class CompanyService:
         return default
 
     @classmethod
-    async def sync_daily_jobs(cls, session: AsyncSession, target_count: int = 5000, force_refresh: bool = False, candidate_domain: str = "Cloud & DevOps") -> List[CompanyJob]:
+    async def sync_daily_jobs(
+        cls,
+        session: AsyncSession,
+        target_count: int = 5000,
+        force_refresh: bool = False,
+        candidate_domain: str = "Cloud & DevOps",
+        include_description: bool = True
+    ) -> List[CompanyJob]:
         """
         Loads active jobs from PostgreSQL / SQLite.
         Preserves 100% of authentic jobs synced by JobSyncEngine across official Career ATS,
@@ -949,20 +956,10 @@ class CompanyService:
         """
         today = datetime.now(timezone.utc).date()
         from sqlalchemy import or_
+        from sqlalchemy.orm import defer
 
-        # 1. Fetch all active jobs stored in database (strictly excluding any junk/corrupt titles)
-        stmt = select(CompanyJob).where(
-            CompanyJob.is_active == True,
-            ~CompanyJob.title.ilike("Opportunity at%"),
-            ~CompanyJob.title.ilike("Technical Opportunity at%"),
-            ~CompanyJob.title.ilike("%?%"),
-            ~CompanyJob.title.ilike("%?lang=%")
-        )
-        result = await session.execute(stmt)
-        cached_jobs = list(result.scalars().all())
-
-        # If force_refresh is requested, clear stale placeholder jobs (OPP- or NO-ROLE-FOUND)
-        # NEVER delete real synced jobs from cloud_sync_worker / JobSyncEngine!
+        # Clear stale placeholder jobs first when force_refresh is requested
+        # so only a single read query is needed afterwards.
         if force_refresh:
             del_stmt = delete(CompanyJob).where(
                 or_(
@@ -973,15 +970,18 @@ class CompanyService:
             await session.execute(del_stmt)
             await session.commit()
 
-            stmt = select(CompanyJob).where(
-                CompanyJob.is_active == True,
-                ~CompanyJob.title.ilike("Opportunity at%"),
-                ~CompanyJob.title.ilike("Technical Opportunity at%"),
-                ~CompanyJob.title.ilike("%?%"),
-                ~CompanyJob.title.ilike("%?lang=%")
-            )
-            result = await session.execute(stmt)
-            cached_jobs = list(result.scalars().all())
+        # Fetch all active jobs stored in database (defer raw_description when only metadata is needed)
+        stmt = select(CompanyJob).where(
+            CompanyJob.is_active == True,
+            ~CompanyJob.title.ilike("Opportunity at%"),
+            ~CompanyJob.title.ilike("Technical Opportunity at%"),
+            ~CompanyJob.title.ilike("%?%"),
+            ~CompanyJob.title.ilike("%?lang=%")
+        )
+        if not include_description:
+            stmt = stmt.options(defer(CompanyJob.raw_description))
+        result = await session.execute(stmt)
+        cached_jobs = list(result.scalars().all())
 
         # Return synced authentic database records directly without overwriting with local placeholders
         if len(cached_jobs) > 0:
