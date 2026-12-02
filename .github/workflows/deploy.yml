@@ -215,11 +215,11 @@ jobs:
             docker run -d \
               --name jobradar_api \
               --restart always \
+              --add-host=host.docker.internal:host-gateway \
               -p 8001:8000 \
               --env-file .env \
               -e PORT_API=8000 \
               -e DEFAULT_USER_EMAIL=boobesh2509@gmail.com \
-              -e DATABASE_URL="sqlite+aiosqlite:////app/data/career_portal.db" \
               -v "$APP_DIR/data:/app/data" \
               "$API_IMAGE"
 
@@ -232,10 +232,11 @@ jobs:
                     docker run -d \
                       --name jobradar_ui \
                       --restart always \
+                      --add-host=host.docker.internal:host-gateway \
                       -p 8501:8501 \
                       --env-file .env \
                       -e PORT_UI=8501 \
-                      -e API_BASE_URL="http://127.0.0.1:8001" \
+                      -e API_BASE_URL="http://host.docker.internal:8001" \
                       -e DEFAULT_USER_EMAIL=boobesh2509@gmail.com \
                       "$UI_IMAGE" || true
                 fi
