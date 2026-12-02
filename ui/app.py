@@ -229,6 +229,126 @@ div[data-testid="stSpinner"] > div {
     color: #8AB4F8 !important;
 }
 
+/* Custom Enterprise Chat Console UI (Remove default Streamlit orange robot look & giant H3 headings) */
+[data-testid="stHeaderActionElements"],
+.stMarkdown a[href^="#"] svg {
+    display: none !important;
+}
+
+[data-testid="stChatMessage"] {
+    background: #141B29 !important;
+    border: 1px solid #253047 !important;
+    border-radius: 10px !important;
+    padding: 12px 14px !important;
+    margin-bottom: 8px !important;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18) !important;
+}
+
+[data-testid="stChatMessage"] h1,
+[data-testid="stChatMessage"] h2,
+[data-testid="stChatMessage"] h3,
+.stTabs [data-testid="stMarkdownContainer"] h1,
+.stTabs [data-testid="stMarkdownContainer"] h2,
+.stTabs [data-testid="stMarkdownContainer"] h3 {
+    font-size: 13.5px !important;
+    line-height: 1.35 !important;
+    font-weight: 600 !important;
+    color: #8AB4F8 !important;
+    margin: 8px 0 4px 0 !important;
+    padding: 0 !important;
+}
+
+[data-testid="stChatMessage"] h4,
+.stTabs [data-testid="stMarkdownContainer"] h4 {
+    font-size: 12.5px !important;
+    line-height: 1.35 !important;
+    font-weight: 600 !important;
+    color: #81C995 !important;
+    margin: 6px 0 3px 0 !important;
+}
+
+[data-testid="stChatMessage"] p,
+[data-testid="stChatMessage"] li {
+    font-size: 12.5px !important;
+    line-height: 1.5 !important;
+    color: #DCE1E8 !important;
+}
+
+[data-testid="stChatMessage"] blockquote {
+    border-left: 3px solid #3B82F6 !important;
+    background: rgba(59, 130, 246, 0.08) !important;
+    padding: 6px 10px !important;
+    margin: 4px 0 8px 0 !important;
+    border-radius: 4px !important;
+    font-size: 11.5px !important;
+    color: #93C5FD !important;
+}
+
+[data-testid="stChatMessageAvatarAssistant"],
+[data-testid="stChatMessageAvatarUser"] {
+    width: 28px !important;
+    height: 28px !important;
+    min-width: 28px !important;
+    border-radius: 6px !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    font-size: 10px !important;
+    font-weight: 700 !important;
+    letter-spacing: 0.04em !important;
+}
+
+[data-testid="stChatMessageAvatarAssistant"] {
+    background: linear-gradient(135deg, #1E3A8A, #2563EB) !important;
+    color: #FFFFFF !important;
+    border: 1px solid rgba(147, 197, 253, 0.35) !important;
+}
+[data-testid="stChatMessageAvatarAssistant"] svg {
+    display: none !important;
+}
+[data-testid="stChatMessageAvatarAssistant"]::after {
+    content: "ATS";
+}
+
+[data-testid="stChatMessageAvatarUser"] {
+    background: linear-gradient(135deg, #0F766E, #0D9488) !important;
+    color: #FFFFFF !important;
+    border: 1px solid rgba(94, 234, 212, 0.35) !important;
+}
+[data-testid="stChatMessageAvatarUser"] svg {
+    display: none !important;
+}
+[data-testid="stChatMessageAvatarUser"]::after {
+    content: "YOU";
+}
+
+/* Custom sleek tabs & inputs */
+.stTabs [data-baseweb="tab-list"] {
+    gap: 6px !important;
+    background: #141A26 !important;
+    padding: 4px !important;
+    border-radius: 8px !important;
+    border: 1px solid #253047 !important;
+}
+.stTabs [data-baseweb="tab"] {
+    border-radius: 6px !important;
+    padding: 6px 12px !important;
+    font-size: 12px !important;
+    font-weight: 500 !important;
+    color: #9AA0A6 !important;
+}
+.stTabs [aria-selected="true"] {
+    background: #24324D !important;
+    color: #8AB4F8 !important;
+}
+
+section[data-testid="stFileUploaderDropzone"] {
+    background: #141A26 !important;
+    border: 1px dashed #334155 !important;
+    border-radius: 8px !important;
+    padding: 10px !important;
+}
+
 /* Native Sidebar Expand/Collapse Controls - Always Touch-Friendly & Visible */
 [data-testid="stExpandSidebarButton"],
 [data-testid="stSidebarCollapsedControl"],
@@ -3585,18 +3705,19 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
                             st.session_state["manual_ats_jobs"] = mj_list
                             st.session_state[f"active_doc_md_{parsed_job['job_id']}"] = clean_markdown_links(doc_md_val)
 
-                            # Seed a lively opening message in the Pro ATS Chat
+                            # Seed a crisp opening summary in the Pro ATS Chat (no giant H3 title)
                             m_chat_key = f"manual_ats_chat_{parsed_job['job_id']}"
+                            miss_str = ", ".join(f"`{m}`" for m in final_report["missing_must_haves"][:6]) or "None"
                             st.session_state[m_chat_key] = [
                                 {
                                     "role": "assistant",
                                     "content": (
-                                        f"### Pro ATS Evaluation Complete: **{final_report['overall_score']}%** — {final_report['verdict']}\n\n"
-                                        f"I audited your document against **{parsed_job['title']}** at **{parsed_job['company_name']}** via **{final_report.get('audit_engine', 'Pro ATS Engine')}**.\n\n"
-                                        f"- **Exact Matches**: {len(final_report['matched_keywords'])} skills\n"
-                                        f"- **Framing Wins Available**: {len(final_report['framing_opportunities'])}\n"
-                                        f"- **Missing Must-Haves**: {', '.join(final_report['missing_must_haves'][:6]) or 'None'}\n\n"
-                                        f"Ask me any question below about why you got this score, or tell me which bullets/skills to tailor and I will update your document in real time!"
+                                        f"**Pro ATS Audit Ready · {final_report['overall_score']}% ({final_report['verdict']})**\n\n"
+                                        f"Evaluated against **{parsed_job['title']}** @ **{parsed_job['company_name']}** via `{final_report.get('audit_engine', 'Pro ATS Engine')}`.\n\n"
+                                        f"- **Exact Keyword Hits**: {len(final_report['matched_keywords'])} verified skills\n"
+                                        f"- **Semantic Framing Wins**: {len(final_report['framing_opportunities'])} quick improvements\n"
+                                        f"- **Missing Must-Haves**: {miss_str}\n\n"
+                                        f"Ask me for any recruiter or hiring manager breakdown, or instruct edits to update your document before saving."
                                     )
                                 }
                             ]
@@ -3711,20 +3832,31 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
                 key="manual_dl_pdf_final"
             )
 
-    # 6-Dimension Breakdown & Knockout Gates
-    st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #E8EAED; margin-top: 12px; margin-bottom: 6px;'>Dimension Breakdown & Hard Knockout Gates</div>", unsafe_allow_html=True)
-    dim_cols = st.columns(5)
-    for idx, (d_name, d_val) in enumerate(report["dimension_scores"].items()):
-        with dim_cols[idx % 5]:
-            st.metric(d_name, f"{d_val}%")
-            st.progress(min(100, max(0, int(round(d_val)))) / 100.0)
+    # Unified 5-Dimension Scorecard Grid + Hard Knockout Gates (Custom Enterprise Cards)
+    dim_cards = "<div style='display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin: 12px 0 10px 0;'>"
+    for d_name, d_val in report["dimension_scores"].items():
+        d_col = "#81C995" if d_val >= 75 else ("#FDD663" if d_val >= 55 else "#F28B82")
+        bar_w = min(100, max(4, int(round(d_val))))
+        dim_cards += (
+            f"<div style='background: #141B29; border: 1px solid #253047; border-radius: 8px; padding: 10px 12px;'>"
+            f"<div style='display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px;'>"
+            f"<span style='font-size: 11px; color: #9AA0A6; font-weight: 500;'>{d_name}</span>"
+            f"<span style='font-size: 14px; color: {d_col}; font-weight: 700;'>{d_val}%</span>"
+            f"</div>"
+            f"<div style='width: 100%; height: 5px; background: #1F293D; border-radius: 3px; overflow: hidden;'>"
+            f"<div style='width: {bar_w}%; height: 100%; background: {d_col}; border-radius: 3px;'></div>"
+            f"</div>"
+            f"</div>"
+        )
+    dim_cards += "</div>"
+    render_html(dim_cards)
 
-    ko_html = "<div style='display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0 14px 0;'>"
+    ko_html = "<div style='display: flex; gap: 10px; flex-wrap: wrap; margin: 6px 0 16px 0;'>"
     for g in report.get("knockout_checks", []):
         g_col = "#81C995" if g["status"] == "PASS" else ("#FDD663" if g["status"] == "WARN" else "#F28B82")
         ko_html += (
-            f"<div style='background: #182030; border: 1px solid {g_col}; border-radius: 6px; padding: 8px 12px; flex: 1; min-width: 220px;'>"
-            f"<div style='font-size: 11px; font-weight: 700; color: {g_col};'>{g['gate']} — {g['status']}</div>"
+            f"<div style='background: #141B29; border: 1px solid #253047; border-left: 3px solid {g_col}; border-radius: 6px; padding: 8px 12px; flex: 1; min-width: 220px;'>"
+            f"<div style='font-size: 11px; font-weight: 700; color: {g_col};'>{g['gate']} · {g['status']}</div>"
             f"<div style='font-size: 11.5px; color: #BDC1C6; margin-top: 2px;'>{g['detail']}</div>"
             f"</div>"
         )
@@ -3735,29 +3867,43 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
     rep_col, chat_col = st.columns([1.05, 1.05], gap="large")
 
     with rep_col:
-        st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #8AB4F8; margin-bottom: 6px;'>Multi-Perspective Pro ATS & Keyword Report</div>", unsafe_allow_html=True)
+        st.markdown("<div style='font-size: 13px; font-weight: 600; color: #8AB4F8; margin-bottom: 6px;'>Multi-Perspective Pro ATS & Keyword Report</div>", unsafe_allow_html=True)
 
         kw_tab1, kw_tab2, kw_tab3 = st.tabs([
-            f"AI Pro Audit",
+            "AI Pro Audit",
             f"Keyword Matrix ({len(report['matched_keywords'])} Hit / {len(report['missing_must_haves'])} Gap)",
-            f"Parseability & STAR Metrics"
+            "Parseability & STAR Metrics"
         ])
         with kw_tab1:
             st.markdown(report.get("ai_pro_review_markdown", ""))
         with kw_tab2:
-            st.markdown("**Matched Exact Keywords:**")
-            st.write(", ".join(f"`{k}`" for k in report["matched_keywords"]) or "_None detected_")
-            st.markdown("**Semantic Framing Wins (You Already Have These Under Synonyms):**")
+            hit_pills = " ".join(f"<span class='chip-green'>{k}</span>" for k in report["matched_keywords"]) or "<span style='color:#9AA0A6;font-size:12px;'>None detected</span>"
+            miss_pills = " ".join(
+                f"<span style='display:inline-block;background:rgba(242,139,130,0.12);border:1px solid rgba(242,139,130,0.35);color:#F28B82;border-radius:4px;padding:2px 8px;font-size:11px;margin:2px;'>{k}</span>"
+                for k in report["missing_must_haves"]
+            ) or "<span class='chip-green'>Zero must-have gaps</span>"
+            pref_pills = " ".join(
+                f"<span class='chip-yellow'>{k}</span>" for k in (report.get("missing_nice_to_haves") or [])
+            ) or "<span style='color:#9AA0A6;font-size:12px;'>None</span>"
+
+            render_html(f"""
+            <div style="background:#141B29;border:1px solid #253047;border-radius:8px;padding:12px 14px;margin-bottom:10px;">
+                <div style="font-size:11.5px;font-weight:600;color:#81C995;margin-bottom:6px;">Exact Verified Keyword Hits ({len(report['matched_keywords'])})</div>
+                <div style="display:flex;flex-wrap:wrap;gap:4px;">{hit_pills}</div>
+            </div>
+            <div style="background:#141B29;border:1px solid #253047;border-radius:8px;padding:12px 14px;margin-bottom:10px;">
+                <div style="font-size:11.5px;font-weight:600;color:#F28B82;margin-bottom:6px;">Missing Must-Have Keywords ({len(report['missing_must_haves'])})</div>
+                <div style="display:flex;flex-wrap:wrap;gap:4px;">{miss_pills}</div>
+            </div>
+            <div style="background:#141B29;border:1px solid #253047;border-radius:8px;padding:12px 14px;">
+                <div style="font-size:11.5px;font-weight:600;color:#FDD663;margin-bottom:6px;">Missing Preferred / Bonus Keywords</div>
+                <div style="display:flex;flex-wrap:wrap;gap:4px;">{pref_pills}</div>
+            </div>
+            """)
             if report["framing_opportunities"]:
+                st.markdown("<div style='font-size:11.5px;font-weight:600;color:#8AB4F8;margin:8px 0 4px 0;'>Semantic Framing Wins (Already in Your Experience):</div>", unsafe_allow_html=True)
                 for f in report["framing_opportunities"]:
                     st.markdown(f"- Candidate `{f['candidate_skill']}` -> Reframe explicitly as **`{f['jd_skill']}`**")
-            else:
-                st.write("_No synonym framing mismatches._")
-            st.markdown("**Missing Must-Have Keywords:**")
-            st.write(", ".join(f"`{k}`" for k in report["missing_must_haves"]) or "_Zero must-have gaps!_")
-            if report.get("missing_nice_to_haves"):
-                st.markdown("**Missing Preferred / Bonus Keywords:**")
-                st.write(", ".join(f"`{k}`" for k in report["missing_nice_to_haves"]))
         with kw_tab3:
             pr = report.get("parseability_report", {})
             p_m1, p_m2, p_m3 = st.columns(3)

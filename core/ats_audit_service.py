@@ -486,27 +486,31 @@ OUTPUT FORMAT (Markdown with these 5 exact headings):
 """
         is_groq = clean_key.startswith("gsk_") or (endpoint and "groq" in endpoint.lower())
         if is_groq:
-            try:
-                r = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {clean_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": "llama-3.3-70b-versatile",
-                        "messages": [
-                            {"role": "system", "content": "You are a Pro Enterprise ATS & Hiring Manager Evaluator."},
-                            {"role": "user", "content": prompt}
-                        ],
-                        "temperature": 0.2,
-                        "max_tokens": 2200
-                    },
-                    timeout=35
-                )
-                if r.status_code == 200:
-                    txt = r.json()["choices"][0]["message"]["content"].strip()
-                    if txt:
-                        return txt, "Groq (llama-3.3-70b-versatile)"
-            except Exception:
-                pass
+            groq_models = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+            for g_model in groq_models:
+                try:
+                    r = requests.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {clean_key}", "Content-Type": "application/json"},
+                        json={
+                            "model": g_model,
+                            "messages": [
+                                {"role": "system", "content": "You are a Pro Enterprise ATS & Hiring Manager Evaluator. Keep markdown headings at ### or #### level and concise."},
+                                {"role": "user", "content": prompt}
+                            ],
+                            "temperature": 0.2,
+                            "max_tokens": 2200
+                        },
+                        timeout=35
+                    )
+                    if r.status_code == 200:
+                        txt = r.json()["choices"][0]["message"]["content"].strip()
+                        if txt:
+                            return txt, f"Groq ({g_model})"
+                    elif r.status_code == 404:
+                        continue
+                except Exception:
+                    continue
         else:
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={clean_key}"

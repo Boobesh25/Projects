@@ -302,7 +302,7 @@ Output JSON only matching this schema:
             try:
                 g_url = "https://api.groq.com/openai/v1/chat/completions"
                 g_payload = {
-                    "model": "llama-3.3-70b-versatile",
+                    "model": "openai/gpt-oss-120b",
                     "messages": [
                         {"role": "system", "content": "You are an expert Executive Document Writer and ATS Optimization Specialist. You strictly output valid JSON."},
                         {"role": "user", "content": prompt}
@@ -751,7 +751,7 @@ CRITICAL RULES:
             try:
                 g_url = "https://api.groq.com/openai/v1/chat/completions"
                 g_payload = {
-                    "model": "llama-3.3-70b-versatile",
+                    "model": "openai/gpt-oss-120b",
                     "messages": [
                         {"role": "system", "content": system_instruction},
                         {"role": "user", "content": f"EXISTING CANDIDATE DOCUMENT:\n\n{existing_md}\n\nUSER PROMPT DIRECTIVE:\n{prompt_directive}\n\nPlease update the existing document accordingly."}

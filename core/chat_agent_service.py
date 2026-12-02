@@ -491,37 +491,40 @@ STRICT OPERATIONAL RULES:
                 g_msgs.append({"role": role, "content": h.get("content", "")})
             g_msgs.append({"role": "user", "content": message})
 
-            try:
-                r = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {effective_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": "llama-3.3-70b-versatile",
-                        "messages": g_msgs,
-                        "temperature": 0.2,
-                        "max_tokens": 2500,
-                        "stream": True
-                    },
-                    stream=True,
-                    timeout=45
-                )
-                if r.status_code == 200:
-                    for line in r.iter_lines(decode_unicode=True):
-                        if line and line.startswith("data:"):
-                            raw_payload = line[5:].strip()
-                            if raw_payload == "[DONE]":
-                                break
-                            try:
-                                chunk_json = json.loads(raw_payload)
-                                delta = chunk_json.get("choices", [{}])[0].get("delta", {}).get("content", "")
-                                if delta:
-                                    yield delta
-                                    await asyncio.sleep(0.01)
-                            except Exception:
-                                continue
-                    return
-            except Exception:
-                pass
+            for g_model in ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]:
+                try:
+                    r = requests.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {effective_key}", "Content-Type": "application/json"},
+                        json={
+                            "model": g_model,
+                            "messages": g_msgs,
+                            "temperature": 0.2,
+                            "max_tokens": 2500,
+                            "stream": True
+                        },
+                        stream=True,
+                        timeout=45
+                    )
+                    if r.status_code == 200:
+                        for line in r.iter_lines(decode_unicode=True):
+                            if line and line.startswith("data:"):
+                                raw_payload = line[5:].strip()
+                                if raw_payload == "[DONE]":
+                                    break
+                                try:
+                                    chunk_json = json.loads(raw_payload)
+                                    delta = chunk_json.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                                    if delta:
+                                        yield delta
+                                        await asyncio.sleep(0.01)
+                                except Exception:
+                                    continue
+                        return
+                    elif r.status_code == 404:
+                        continue
+                except Exception:
+                    continue
         else:
             contents = []
             for h in history[-8:]:
