@@ -205,6 +205,29 @@ div[data-testid="stStatusWidget"] {
     font-size: 11.5px !important;
 }
 
+@keyframes jrSpin {
+    0% { transform: rotate(0deg); }
+    100% { transform: rotate(360deg); }
+}
+
+.jr-btn-spinner {
+    display: inline-block;
+    width: 13px;
+    height: 13px;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #FFFFFF;
+    border-radius: 50%;
+    animation: jrSpin 0.65s linear infinite;
+    margin-right: 7px;
+    vertical-align: middle;
+    flex-shrink: 0;
+}
+
+button.jr-btn-active,
+[data-testid="stRadio"] label.jr-btn-active {
+    filter: brightness(0.92) !important;
+}
+
 /* Eliminate screen-wide blur / opacity fade when widgets update on rerun */
 [data-stale="true"],
 [data-stale="true"] *,
@@ -4747,6 +4770,176 @@ def render_no_openings_table(title: str, subtitle: str, items: List[Dict[str, An
     """
     render_html(full_table)
 
+def inject_instant_button_spinner():
+    """
+    Attaches a zero-latency capture-phase click listener on window.parent.document
+    so every clicked button, tab, or sidebar item immediately displays an animated
+    inline spinner and header activity badge until the next render finishes.
+    """
+    components.html(
+        """
+        <script>
+        (function() {
+            const pWin = window.parent;
+            const pDoc = pWin.document;
+            if (!pDoc) return;
+
+            if (!pDoc.getElementById("jr-spinner-style")) {
+                const st = pDoc.createElement("style");
+                st.id = "jr-spinner-style";
+                st.textContent = `
+                    @keyframes jrSpinParent {
+                        0% { transform: rotate(0deg); }
+                        100% { transform: rotate(360deg); }
+                    }
+                    .jr-btn-spinner {
+                        display: inline-block !important;
+                        width: 13px !important;
+                        height: 13px !important;
+                        border: 2px solid rgba(255, 255, 255, 0.35) !important;
+                        border-top-color: #FFFFFF !important;
+                        border-radius: 50% !important;
+                        animation: jrSpinParent 0.65s linear infinite !important;
+                        margin-right: 7px !important;
+                        vertical-align: middle !important;
+                        flex-shrink: 0 !important;
+                    }
+                    #jr-live-pill {
+                        position: fixed;
+                        top: 9px;
+                        right: 18px;
+                        z-index: 100008;
+                        display: none;
+                        align-items: center;
+                        gap: 8px;
+                        background: #182235;
+                        border: 1px solid #3B82F6;
+                        color: #93C5FD;
+                        padding: 4px 12px;
+                        border-radius: 6px;
+                        font-size: 12px;
+                        font-weight: 500;
+                        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+                    }
+                `;
+                pDoc.head.appendChild(st);
+            }
+
+            let pill = pDoc.getElementById("jr-live-pill");
+            if (!pill) {
+                pill = pDoc.createElement("div");
+                pill.id = "jr-live-pill";
+                pill.innerHTML = '<span class="jr-btn-spinner" style="margin-right:0!important;border-top-color:#60A5FA!important;"></span><span id="jr-live-pill-txt">Loading...</span>';
+                pDoc.body.appendChild(pill);
+            }
+
+            function clearSpinners() {
+                pDoc.querySelectorAll(".jr-btn-spinner-dynamic").forEach(el => el.remove());
+                pDoc.querySelectorAll(".jr-btn-active").forEach(el => el.classList.remove("jr-btn-active"));
+                const p = pDoc.getElementById("jr-live-pill");
+                if (p) p.style.display = "none";
+            }
+
+            if (pWin.__jrBtnHooked) return;
+            pWin.__jrBtnHooked = true;
+
+            let seenRunning = false;
+            let fallbackTimer = null;
+            let pollTimer = null;
+
+            function isAppRunning() {
+                const app = pDoc.querySelector(".stApp");
+                const state = app ? app.getAttribute("data-test-script-state") : "";
+                if (state === "running") return true;
+                const sw = pDoc.querySelector('[data-testid="stStatusWidget"]');
+                if (sw && /running/i.test(sw.innerText || "")) return true;
+                return false;
+            }
+
+            function attachSpinnerTo(target) {
+                if (!target || target.querySelector(".jr-btn-spinner-dynamic")) return;
+                const sp = pDoc.createElement("span");
+                sp.className = "jr-btn-spinner jr-btn-spinner-dynamic";
+                target.prepend(sp);
+                target.classList.add("jr-btn-active");
+            }
+
+            function startWatcher() {
+                if (pollTimer) clearInterval(pollTimer);
+                pollTimer = setInterval(function() {
+                    if (isAppRunning()) {
+                        seenRunning = true;
+                        const p = pDoc.getElementById("jr-live-pill");
+                        if (p) p.style.display = "inline-flex";
+                    } else if (seenRunning) {
+                        seenRunning = false;
+                        clearInterval(pollTimer);
+                        pollTimer = null;
+                        clearSpinners();
+                    }
+                }, 200);
+            }
+
+            pDoc.addEventListener("click", function(e) {
+                const rawTarget = e.target;
+                if (!rawTarget || !rawTarget.closest) return;
+
+                // Match Streamlit buttons, sidebar radio nav items, or tabs
+                const btn = rawTarget.closest(
+                    'div[data-testid="stButton"] button, ' +
+                    'div[data-testid="stFormSubmitButton"] button, ' +
+                    'div[data-testid="stRadio"] label, ' +
+                    'button[role="tab"]'
+                );
+                if (!btn) return;
+                if (rawTarget.closest('div[data-testid="stDownloadButton"]')) return;
+
+                attachSpinnerTo(btn);
+                seenRunning = isAppRunning();
+
+                const lbl = (btn.innerText || "").trim().slice(0, 28);
+                const p = pDoc.getElementById("jr-live-pill");
+                const pTxt = pDoc.getElementById("jr-live-pill-txt");
+                if (p && pTxt) {
+                    pTxt.textContent = lbl ? ("Working: " + lbl + "...") : "Working...";
+                    p.style.display = "inline-flex";
+                }
+
+                startWatcher();
+                if (fallbackTimer) clearTimeout(fallbackTimer);
+                fallbackTimer = setTimeout(function() {
+                    if (!seenRunning && !isAppRunning()) {
+                        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+                        clearSpinners();
+                    }
+                }, 1500);
+            }, true);
+
+            const observer = new MutationObserver(function() {
+                if (isAppRunning()) {
+                    seenRunning = true;
+                    const p = pDoc.getElementById("jr-live-pill");
+                    if (p) p.style.display = "inline-flex";
+                } else if (seenRunning) {
+                    seenRunning = false;
+                    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+                    clearSpinners();
+                }
+            });
+
+            const appEl = pDoc.querySelector(".stApp");
+            if (appEl) {
+                observer.observe(appEl, { attributes: true, attributeFilter: ["data-test-script-state"] });
+            }
+            observer.observe(pDoc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-test-script-state"] });
+        })();
+        </script>
+        """,
+        height=0,
+        width=0
+    )
+
+
 # -----------------------------------------------------------------------------
 # Main Routing
 # -----------------------------------------------------------------------------
@@ -4755,6 +4948,7 @@ def main():
         render_login()
     else:
         render_main_dashboard()
+    inject_instant_button_spinner()
 
 if __name__ == "__main__":
     main()
