@@ -416,11 +416,12 @@ async def generate_chat_stream(
     history: List[Dict[str, str]],
     job_data: Dict[str, Any],
     existing_markdown: str,
-    api_key: Optional[str] = None
+    api_key: Optional[str] = None,
+    endpoint: Optional[str] = None
 ) -> AsyncGenerator[str, None]:
     """
     Main entry point for multi-agent chat streaming.
-    Dispatches to GeneralAgent (Classifier), ATSAgent, EditorAgent, or Gemini 2.0 Flash.
+    Dispatches to GeneralAgent (Classifier), ATSAgent, EditorAgent, Groq Llama-3.3, or Gemini 2.0 Flash.
     """
     effective_key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
 
@@ -430,15 +431,37 @@ async def generate_chat_stream(
     req_skills = job_data.get("skills_required") or job_data.get("tech_stack") or []
     req_text = job_data.get("raw_markdown") or job_data.get("raw_description") or ""
     score_val = job_data.get("match_score", 63.1)
+    ats_report = job_data.get("ats_report") or {}
 
-    # 1. LLM Path: If Gemini API key is provided, use structured Tri-Agent system prompt
+    task_hint = GeneralAgent.classify_task(message, history)
+    if task_hint == "DOCUMENT_EDITOR":
+        yield "> *[Editor Agent]* Preparing surgical document modifications while preserving authentic experience...\n\n"
+    elif task_hint == "ATS_AUDIT":
+        yield "> *[Pro ATS Agent]* Auditing knockout gates, keyword coverage, STAR metrics & parseability...\n\n"
+    else:
+        yield "> *[Career Strategist]* Evaluating target role requirements & hiring manager expectations...\n\n"
+    await asyncio.sleep(0.03)
+
+    ats_context_block = ""
+    if ats_report:
+        ats_context_block = f"""
+PRO ATS AUDIT BREAKDOWN:
+- Overall Verdict: {ats_report.get('verdict', 'N/A')} ({ats_report.get('overall_score', score_val)}%)
+- Dimension Scores: {json.dumps(ats_report.get('dimension_scores', {}))}
+- Knockout Checks: {json.dumps(ats_report.get('knockout_checks', []))}
+- Missing Must-Haves: {', '.join(ats_report.get('missing_must_haves', [])[:15])}
+- Framing Wins: {json.dumps(ats_report.get('framing_opportunities', [])[:8])}
+- Parseability & Impact: {json.dumps(ats_report.get('parseability_report', {}))}
+"""
+
+    # 1. LLM Path: Supports both Groq (gsk_...) and Google Gemini (AIza...)
     if effective_key:
         system_prompt = f"""
-You are the JobRadar Executive Career Intelligence Multi-Agent System.
+You are the JobRadar Executive Career Intelligence & Pro ATS Multi-Agent System.
 You operate cooperatively as three internal specialists:
 1. General Agent: Classifies user directives, understands conversation history, and coordinates the response.
-2. ATS Agent: Evaluates the requisition alignment score ({score_val}%). Breaks down why the score is {score_val}%, differentiates between "Experience Lacking (hard missing skills)" vs "Experience Highlighted Differently (semantic framing / terminology differences)", and outlines how to boost the score to 85%+.
-3. Editor Agent: Modifies the candidate's authentic document when requested. Strictly preserves genuine facts (Corent Technology, employment dates, degrees, metrics). When modifying the document, outputs the FULL updated document wrapped exactly in:
+2. ATS Agent: Evaluates the requisition alignment score ({score_val}%). Breaks down every perspective like a real-world enterprise ATS (Workday/Greenhouse/Taleo) + Recruiter + Hiring Manager, differentiates between "Experience Lacking (hard missing skills)" vs "Experience Highlighted Differently (semantic framing / terminology differences)", and outlines exact steps to reach 85%+.
+3. Editor Agent: Modifies the candidate's authentic document when requested. Strictly preserves genuine facts (real employers, employment dates, degrees, metrics). When modifying the document, outputs the FULL updated document wrapped exactly in:
    <<<UPDATED_DOCUMENT>>>
    [complete updated markdown document without backticks]
    <<<END_UPDATED_DOCUMENT>>>
@@ -447,60 +470,97 @@ TARGET REQUISITION:
 - Position: {job_title} at {company} (via {portal})
 - Alignment Match Score: {score_val}%
 - Required Tech Stack: {', '.join(req_skills)}
+{ats_context_block}
 - Description Excerpt:
-{req_text[:1400]}
+{req_text[:2800]}
 
 CANDIDATE'S AUTHENTIC CURRENT DOCUMENT (MARKDOWN):
-{existing_markdown}
+{existing_markdown[:6000]}
 
 STRICT OPERATIONAL RULES:
-- If the user asks why the alignment is {score_val}% (or why the score is what it is), ACT AS THE ATS AGENT:
-  1. Explain the score calculation (55% technical skill match, 25% semantic domain fit, 20% seniority/experience).
-  2. Clearly separate "Experience Highlighted Differently" (e.g. candidate has RAG or FastAPI or Bedrock, but JD uses full or alternate terms) from "Experience Lacking" (hard missing tools).
-  3. Provide concrete actions to reach 85%+.
-- If the user asks to add a skill, tune summary, or modify the document, ACT AS THE EDITOR AGENT and emit <<<UPDATED_DOCUMENT>>>.
-- Maintain seamless conversational continuity with prior conversation turns.
+- If the user asks why the score is {score_val}%, or asks for ATS critique/feedback, ACT AS THE PRO ATS AGENT and give concrete, section-by-section evidence referencing the exact JD and candidate bullets.
+- If the user asks to alter, rewrite, add a skill, tune summary, or optimize the document, ACT AS THE EDITOR AGENT and emit the complete updated markdown inside <<<UPDATED_DOCUMENT>>> tags.
+- Maintain seamless conversational continuity with prior turns.
 """
-        contents = []
-        for h in history[-8:]:
-            role = "user" if h.get("role") == "user" else "model"
-            contents.append({"role": role, "parts": [{"text": h.get("content", "")}]})
-        contents.append({"role": "user", "parts": [{"text": message}]})
+        is_groq = effective_key.startswith("gsk_") or (endpoint and "groq" in endpoint.lower())
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse&key={effective_key}"
-        payload = {
-            "contents": contents,
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "generationConfig": {"temperature": 0.2}
-        }
+        if is_groq:
+            g_msgs = [{"role": "system", "content": system_prompt}]
+            for h in history[-8:]:
+                role = "user" if h.get("role") == "user" else "assistant"
+                g_msgs.append({"role": role, "content": h.get("content", "")})
+            g_msgs.append({"role": "user", "content": message})
 
-        try:
-            r = requests.post(url, json=payload, stream=True, timeout=35)
-            if r.status_code == 200:
-                for line in r.iter_lines(decode_unicode=True):
-                    if line and line.startswith("data:"):
-                        try:
-                            data_json = json.loads(line[5:].strip())
-                            candidates = data_json.get("candidates", [])
-                            if candidates:
-                                text_chunk = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                                if text_chunk:
-                                    yield text_chunk
+            try:
+                r = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {effective_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": "llama-3.3-70b-versatile",
+                        "messages": g_msgs,
+                        "temperature": 0.2,
+                        "max_tokens": 2500,
+                        "stream": True
+                    },
+                    stream=True,
+                    timeout=45
+                )
+                if r.status_code == 200:
+                    for line in r.iter_lines(decode_unicode=True):
+                        if line and line.startswith("data:"):
+                            raw_payload = line[5:].strip()
+                            if raw_payload == "[DONE]":
+                                break
+                            try:
+                                chunk_json = json.loads(raw_payload)
+                                delta = chunk_json.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                                if delta:
+                                    yield delta
                                     await asyncio.sleep(0.01)
-                        except Exception:
-                            continue
-                return
-        except Exception:
-            pass  # Fall through to local multi-agent system
+                            except Exception:
+                                continue
+                    return
+            except Exception:
+                pass
+        else:
+            contents = []
+            for h in history[-8:]:
+                role = "user" if h.get("role") == "user" else "model"
+                contents.append({"role": role, "parts": [{"text": h.get("content", "")}]})
+            contents.append({"role": "user", "parts": [{"text": message}]})
+
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse&key={effective_key}"
+            payload = {
+                "contents": contents,
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "generationConfig": {"temperature": 0.2}
+            }
+
+            try:
+                r = requests.post(url, json=payload, stream=True, timeout=35)
+                if r.status_code == 200:
+                    for line in r.iter_lines(decode_unicode=True):
+                        if line and line.startswith("data:"):
+                            try:
+                                data_json = json.loads(line[5:].strip())
+                                candidates = data_json.get("candidates", [])
+                                if candidates:
+                                    text_chunk = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                                    if text_chunk:
+                                        yield text_chunk
+                                        await asyncio.sleep(0.01)
+                            except Exception:
+                                continue
+                    return
+            except Exception:
+                pass  # Fall through to local multi-agent system
 
     # 2. Local Multi-Agent Dispatcher (GeneralAgent classifies -> routes to ATSAgent or EditorAgent)
-    task_type = GeneralAgent.classify_task(message, history)
-
-    if task_type == "ATS_AUDIT":
+    if task_hint == "ATS_AUDIT":
         async for chunk in ATSAgent.run_ats_audit_stream(message, history, job_data, existing_markdown):
             yield chunk
 
-    elif task_type == "DOCUMENT_EDITOR":
+    elif task_hint == "DOCUMENT_EDITOR":
         async for chunk in EditorAgent.run_editor_stream(message, history, job_data, existing_markdown):
             yield chunk
 

@@ -777,8 +777,7 @@ async def tailor_chat(
     user_id = user_payload["sub"]
     user = await session.scalar(select(User).where(User.id == user_id))
     effective_key = req.api_key or (user.api_key if user else None)
-    if not effective_key:
-        raise HTTPException(status_code=400, detail="Gemini API Key required. Configure your personal key in settings or onboarding.")
+    user_endpoint = user.llm_endpoint if user else None
 
     try:
         from core.chat_agent_service import generate_chat_stream
@@ -792,11 +791,94 @@ async def tailor_chat(
             history=hist_dicts,
             job_data=req.job_data,
             existing_markdown=req.existing_markdown,
-            api_key=effective_key
+            api_key=effective_key,
+            endpoint=user_endpoint
         ):
             yield chunk
 
     return StreamingResponse(stream_generator(), media_type="text/plain; charset=utf-8")
+
+
+# -----------------------------------------------------------------------------
+# Manual Pro ATS Check Endpoints (Document + Manual JD)
+# -----------------------------------------------------------------------------
+class ProATSEvalRequest(BaseModel):
+    candidate_markdown: Optional[str] = ""
+    jd_text: str
+    role_title: Optional[str] = ""
+    company_name: Optional[str] = ""
+    api_key: Optional[str] = None
+
+
+@app.post("/api/ats/parse-document")
+async def ats_parse_document(
+    file: UploadFile = File(...),
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload)
+):
+    """Parses an uploaded PDF, DOCX, MD, or TXT document into editable Markdown and ATS structural metrics."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded document file is empty.")
+
+    try:
+        from core.ats_audit_service import ProATSAuditEngine
+    except ImportError:
+        from ats_audit_service import ProATSAuditEngine
+
+    parsed = ProATSAuditEngine.parse_uploaded_document(content, file.filename or "document.txt")
+    if not parsed.get("raw_text") or len(parsed["raw_text"].strip()) < 40:
+        raise HTTPException(status_code=422, detail="Could not extract readable text from the uploaded file.")
+    return parsed
+
+
+@app.post("/api/ats/pro-evaluate-stream")
+async def ats_pro_evaluate_stream(
+    req: ProATSEvalRequest,
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """
+    Streams live NDJSON audit steps and runs a full real-world Pro ATS + AI evaluation
+    for any manual document + manual JD combination.
+    """
+    if not req.jd_text or len(req.jd_text.strip()) < 30:
+        raise HTTPException(status_code=400, detail="Please provide a complete Job Description (at least 30 characters).")
+
+    user_id = user_payload["sub"]
+    user = await session.scalar(select(User).where(User.id == user_id))
+    cand = await session.scalar(select(CandidateProfile).where(CandidateProfile.user_id == user_id))
+
+    doc_md = (req.candidate_markdown or "").strip()
+    if not doc_md and cand:
+        try:
+            from core.profile_optimizer import get_candidate_base_markdown
+        except ImportError:
+            from profile_optimizer import get_candidate_base_markdown
+        doc_md = get_candidate_base_markdown(user.email if user else "", cand.profile_yaml)
+
+    if not doc_md or len(doc_md) < 40:
+        raise HTTPException(status_code=400, detail="Please upload a candidate document or complete profile onboarding first.")
+
+    effective_key = req.api_key or (user.api_key if user else None)
+    user_endpoint = user.llm_endpoint if user else None
+
+    try:
+        from core.ats_audit_service import ProATSAuditEngine
+    except ImportError:
+        from ats_audit_service import ProATSAuditEngine
+
+    return StreamingResponse(
+        ProATSAuditEngine.stream_pro_ats_evaluation(
+            candidate_markdown=doc_md,
+            jd_text=req.jd_text,
+            role_title=req.role_title or "",
+            company_name=req.company_name or "",
+            candidate_profile_yaml=cand.profile_yaml if cand else None,
+            api_key=effective_key,
+            endpoint=user_endpoint
+        ),
+        media_type="application/x-ndjson"
+    )
 
 @app.post("/api/tailor/drive-upload")
 async def tailor_drive_upload(

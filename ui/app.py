@@ -191,9 +191,42 @@ div[data-testid="stToolbar"] {
 #MainMenu,
 div[data-testid="stToolbarActions"],
 div[data-testid="stDecoration"],
-div[data-testid="stStatusWidget"],
 footer {
     display: none !important;
+}
+
+/* Crisp compact top-right status indicator during active actions */
+div[data-testid="stStatusWidget"] {
+    background: #1E2738 !important;
+    border: 1px solid #3B82F6 !important;
+    border-radius: 6px !important;
+    padding: 2px 10px !important;
+    color: #8AB4F8 !important;
+    font-size: 11.5px !important;
+}
+
+/* Eliminate screen-wide blur / opacity fade when widgets update on rerun */
+[data-stale="true"],
+[data-stale="true"] *,
+.stApp [data-stale="true"],
+[data-testid="stAppViewContainer"],
+[data-testid="stAppViewContainer"] *,
+[data-testid="stAppViewBlockContainer"],
+[data-testid="stVerticalBlock"],
+.element-container {
+    opacity: 1 !important;
+    filter: none !important;
+    -webkit-filter: none !important;
+    transition: none !important;
+}
+
+/* Sharp visible inline spinner & live status container */
+div[data-testid="stSpinner"] > div {
+    background: #1E2738 !important;
+    border: 1px solid #2D3B55 !important;
+    border-radius: 6px !important;
+    padding: 8px 14px !important;
+    color: #8AB4F8 !important;
 }
 
 /* Native Sidebar Expand/Collapse Controls - Always Touch-Friendly & Visible */
@@ -1334,6 +1367,54 @@ def load_daily_companies(target_count: int = 5000, force_refresh: bool = False):
     except Exception as ex:
         st.session_state.companies_load_error = str(ex)
 
+def stream_agent_chat_response(payload: Dict[str, Any]):
+    """
+    Streams conversational responses from /api/tailor/chat while holding back
+    tag prefixes cleanly so <<<UPDATED_DOCUMENT>>> updates session state silently.
+    """
+    r = requests.post(f"{API_BASE}/api/tailor/chat", json=payload, headers=get_auth_headers(), stream=True, timeout=60)
+    if r.status_code != 200:
+        yield f"Server Error: {r.text}"
+        return
+
+    doc_tag = "<<<UPDATED_DOCUMENT>>>"
+    end_tag = "<<<END_UPDATED_DOCUMENT>>>"
+    tail_hold = len(doc_tag)
+    buf = ""
+    emitted_len = 0
+    in_doc = False
+    doc_buf = ""
+
+    for chunk in r.iter_content(chunk_size=128, decode_unicode=True):
+        if not chunk:
+            continue
+        if in_doc:
+            doc_buf += chunk
+            continue
+
+        buf += chunk
+        if doc_tag in buf:
+            in_doc = True
+            pre_doc, post_doc = buf.split(doc_tag, 1)
+            if len(pre_doc) > emitted_len:
+                yield pre_doc[emitted_len:]
+                emitted_len = len(pre_doc)
+            doc_buf = post_doc
+        else:
+            safe_end = max(emitted_len, len(buf) - tail_hold)
+            if safe_end > emitted_len:
+                yield buf[emitted_len:safe_end]
+                emitted_len = safe_end
+
+    if not in_doc and len(buf) > emitted_len:
+        yield buf[emitted_len:]
+
+    if in_doc and doc_buf:
+        new_doc = doc_buf.split(end_tag)[0].strip()
+        if new_doc:
+            st.session_state["_pending_new_doc"] = new_doc
+
+
 # -----------------------------------------------------------------------------
 # Component: Deep Analysis & Document Tailoring Workbench (Split-Screen Mode)
 # -----------------------------------------------------------------------------
@@ -1341,26 +1422,27 @@ def render_deep_analysis_tab(user_email: str, user_name: str):
     st.markdown("<div style='font-size: 15px; font-weight: 500; color: #E8EAED; margin-bottom: 2px;'>Document Tailoring & Split-Screen Live Editor</div>", unsafe_allow_html=True)
     st.markdown("<div style='font-size: 12px; color: #9AA0A6; margin-bottom: 14px;'>Interactive side-by-side workbench: modify your authentic existing document with AI prompting and direct editing on the left, while watching the live ATS document preview update in real-time on the right.</div>", unsafe_allow_html=True)
 
-    # 1. Collect analyzed jobs
+    # 1. Collect analyzed jobs (including any Manual ATS Pro Analyzer targets)
+    selected_jid = st.session_state.get("selected_tailor_job_id")
+    manual_jobs = st.session_state.get("manual_ats_jobs", [])
     res = st.session_state.analysis_results
-    if not res:
+    if not res and not (selected_jid and str(selected_jid).startswith("MAN-")):
         try:
             with st.spinner("Evaluating profile against active requisitions..."):
-                r = requests.post(f"{API_BASE}/api/analyze", json={"selected_group": "All"}, headers=get_auth_headers(), timeout=35)
+                r = requests.post(f"{API_BASE}/api/analyze", json={"selected_group": "All"}, headers=get_auth_headers(), timeout=90)
                 if r.status_code == 200:
                     st.session_state.analysis_results = r.json()
                     res = st.session_state.analysis_results
         except Exception:
             pass
 
-    all_jobs = []
+    all_jobs = list(manual_jobs)
     if res:
-        all_jobs = res.get("exact_matches", []) + res.get("action_needed", []) + res.get("cross_domain", []) + res.get("divergent", [])
+        all_jobs.extend(res.get("exact_matches", []) + res.get("action_needed", []) + res.get("cross_domain", []) + res.get("divergent", []))
     if not all_jobs and st.session_state.daily_jobs:
         all_jobs = [j for j in st.session_state.daily_jobs if j.get("job_id") != "NO-ROLE-FOUND"]
 
     # Determine default selected job
-    selected_jid = st.session_state.get("selected_tailor_job_id")
     if selected_jid and not any(j.get("job_id") == selected_jid for j in all_jobs):
         matched_in_daily = [j for j in (st.session_state.daily_jobs or []) if j.get("job_id") == selected_jid]
         if matched_in_daily:
@@ -1669,36 +1751,7 @@ def render_deep_analysis_tab(user_email: str, user_name: str):
                         "api_key": st.session_state.get("user_gemini_key")
                     }
 
-                    def _api_stream():
-                        r = requests.post(f"{API_BASE}/api/tailor/chat", json=payload, headers=get_auth_headers(), stream=True, timeout=60)
-                        if r.status_code != 200:
-                            yield f"Server Error: {r.text}"
-                            return
-                        doc_tag = "<<<UPDATED_DOCUMENT>>>"
-                        end_tag = "<<<END_UPDATED_DOCUMENT>>>"
-                        buf = ""
-                        in_doc = False
-                        doc_buf = ""
-                        for chunk in r.iter_content(chunk_size=64, decode_unicode=True):
-                            if not chunk:
-                                continue
-                            buf += chunk
-                            if not in_doc:
-                                if doc_tag in buf:
-                                    in_doc = True
-                                    parts = buf.split(doc_tag, 1)
-                                    yield parts[0]
-                                    doc_buf = parts[1]
-                                else:
-                                    yield chunk
-                            else:
-                                doc_buf += chunk
-                        if in_doc and doc_buf:
-                            new_doc = doc_buf.split(end_tag)[0].strip()
-                            if new_doc:
-                                st.session_state["_pending_new_doc"] = new_doc
-
-                    reply_text = st.write_stream(_api_stream())
+                    reply_text = st.write_stream(stream_agent_chat_response(payload))
                     st.session_state[chat_key].append({"role": "assistant", "content": reply_text})
                     
                     if "_pending_new_doc" in st.session_state:
@@ -1847,6 +1900,7 @@ def render_main_dashboard():
     if "nav" in st.query_params:
         target_nav = str(st.query_params.get("nav", "")).replace("+", " ")
         valid_navs = [
+            "Manual ATS Pro Analyzer",
             "Analyse Companies",
             "Results & Recommendations",
             "Deep Analysis & Tailoring",
@@ -1856,7 +1910,12 @@ def render_main_dashboard():
             "Job Sync Engine"
         ]
         for v in valid_navs:
-            if v.lower() == target_nav.lower() or ("deep" in target_nav.lower() and "tailor" in v.lower()) or ("sync" in target_nav.lower() and "sync" in v.lower()):
+            if (
+                v.lower() == target_nav.lower()
+                or ("manual" in target_nav.lower() and "manual" in v.lower())
+                or ("deep" in target_nav.lower() and "tailor" in v.lower())
+                or ("sync" in target_nav.lower() and "sync" in v.lower())
+            ):
                 st.session_state.nav_selection = v
                 break
     if "job_id" in st.query_params:
@@ -1926,6 +1985,7 @@ def render_main_dashboard():
         menu_options = [
             "Analyse Companies",
             "Results & Recommendations",
+            "Manual ATS Pro Analyzer",
             "Deep Analysis & Tailoring",
             "Candidate Profile",
             "Settings & Re-upload",
@@ -3292,6 +3352,500 @@ def render_main_dashboard():
     # -------------------------------------------------------------------------
     elif "Job Sync Engine" in selected_menu:
         render_job_sync_engine_tab(user_email)
+
+    # -------------------------------------------------------------------------
+    # TAB 7: MANUAL ATS PRO ANALYZER (Manual Document + Manual JD + Chat + Tailor)
+    # -------------------------------------------------------------------------
+    elif "Manual ATS Pro Analyzer" in selected_menu:
+        render_manual_ats_pro_tab(user_email, user_name)
+
+
+# -----------------------------------------------------------------------------
+# Component: Manual Pro ATS Analyzer, Interactive Chat & Tailor Connector
+# -----------------------------------------------------------------------------
+def render_manual_ats_pro_tab(user_email: str, user_name: str):
+    """
+    Dedicated Real-World Enterprise ATS Check & Multi-Perspective AI Analyzer.
+    Allows uploading any candidate document (or using onboarded profile) + pasting
+    any manual JD, running an exhaustive 6-dimension + AI audit with live progress,
+    discussing findings in an interactive Pro ATS Chat, and seamlessly opening the
+    Document Tailor Workbench to alter & save the document.
+    """
+    st.markdown("""
+    <div style="margin-bottom: 14px;">
+        <div style="font-size: 16px; font-weight: 600; color: #E8EAED;">Manual Pro ATS Analyzer & Interactive Coach</div>
+        <div style="font-size: 12px; color: #9AA0A6; margin-top: 2px;">
+            Upload any candidate document and paste any Job Description manually to run a real-world enterprise ATS simulation (Knockout Gates, Must-Have Keywords, STAR Impact, Parseability, and Multi-Perspective AI Audit), discuss gaps in live chat, and alter & save directly in the Tailor Workbench.
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Ensure state containers exist
+    if "manual_ats_doc_md" not in st.session_state:
+        base_md = ""
+        try:
+            r_md = requests.get(f"{API_BASE}/api/profile/markdown", headers=get_auth_headers(), timeout=5)
+            if r_md.status_code == 200:
+                base_md = r_md.json().get("markdown", "")
+        except Exception:
+            pass
+        if not base_md:
+            base_md = get_candidate_base_markdown(user_email, "")
+        st.session_state["manual_ats_doc_md"] = clean_markdown_links(base_md)
+
+    if "manual_ats_jobs" not in st.session_state:
+        st.session_state["manual_ats_jobs"] = []
+
+    # -------------------------------------------------------------------------
+    # 1. SIDE-BY-SIDE INPUTS: Candidate Document | Manual JD
+    # -------------------------------------------------------------------------
+    in_col1, in_col2 = st.columns([1.0, 1.1], gap="large")
+
+    with in_col1:
+        st.markdown("<div style='font-size: 13px; font-weight: 600; color: #8AB4F8; margin-bottom: 6px;'>1. Candidate Document Input</div>", unsafe_allow_html=True)
+        doc_source = st.radio(
+            "Document Source",
+            ["Upload Custom Document (PDF / DOCX / MD / TXT)", "Use Onboarded Profile Document"],
+            index=1 if st.session_state.get("manual_ats_doc_md") else 0,
+            horizontal=True,
+            key="manual_ats_doc_src"
+        )
+
+        if doc_source.startswith("Upload"):
+            up_doc = st.file_uploader(
+                "Upload Candidate Document",
+                type=["pdf", "docx", "md", "txt"],
+                key="manual_ats_doc_uploader",
+                label_visibility="collapsed"
+            )
+            if up_doc is not None and st.session_state.get("manual_ats_last_file") != f"{up_doc.name}_{up_doc.size}":
+                with st.status(f"Parsing uploaded document '{up_doc.name}'...", expanded=True) as p_stat:
+                    st.write("Extracting layout, contact headers, section boundaries & bullet points...")
+                    try:
+                        r_up = requests.post(
+                            f"{API_BASE}/api/ats/parse-document",
+                            files={"file": (up_doc.name, up_doc.getvalue(), up_doc.type or "application/octet-stream")},
+                            headers=get_auth_headers(),
+                            timeout=30
+                        )
+                        if r_up.status_code == 200:
+                            parsed_doc = r_up.json()
+                            st.session_state["manual_ats_doc_md"] = parsed_doc.get("markdown", "")
+                            st.session_state.pop("manual_ats_doc_editor", None)
+                            st.session_state["manual_ats_doc_metrics"] = parsed_doc.get("metrics", {})
+                            st.session_state["manual_ats_last_file"] = f"{up_doc.name}_{up_doc.size}"
+                            st.write(f"Parsed {parsed_doc.get('metrics', {}).get('word_count', 0)} words & {parsed_doc.get('metrics', {}).get('total_bullets', 0)} bullet points.")
+                            p_stat.update(label=f"Loaded '{up_doc.name}' cleanly!", state="complete", expanded=False)
+                        else:
+                            p_stat.update(label=f"Document parse failed ({r_up.status_code})", state="error")
+                            st.error(r_up.text)
+                    except Exception as ex:
+                        p_stat.update(label="Upload error", state="error")
+                        st.error(str(ex))
+        else:
+            if st.button("Reload Fresh Onboarded Base Document", key="reload_base_manual_ats", type="secondary"):
+                with st.spinner("Loading onboarded document from profile..."):
+                    try:
+                        r_md = requests.get(f"{API_BASE}/api/profile/markdown", headers=get_auth_headers(), timeout=5)
+                        if r_md.status_code == 200:
+                            st.session_state["manual_ats_doc_md"] = clean_markdown_links(r_md.json().get("markdown", ""))
+                            st.session_state.pop("manual_ats_doc_editor", None)
+                            st.success("Reloaded onboarded base document.")
+                    except Exception as ex:
+                        st.error(f"Could not reload profile document: {ex}")
+
+        doc_md_val = st.text_area(
+            "Candidate Document Content (Editable Markdown)",
+            value=st.session_state.get("manual_ats_doc_md", ""),
+            height=260,
+            key="manual_ats_doc_editor"
+        )
+        if doc_md_val != st.session_state.get("manual_ats_doc_md", ""):
+            st.session_state["manual_ats_doc_md"] = doc_md_val
+
+        doc_m = st.session_state.get("manual_ats_doc_metrics")
+        word_c = len(re.findall(r"\b\w+\b", doc_md_val or ""))
+        st.caption(f"Document Length: {word_c} words" + (f" | Bullets: {doc_m.get('total_bullets', 0)} ({doc_m.get('quantification_pct', 0)}% quantified)" if doc_m else ""))
+
+    with in_col2:
+        st.markdown("<div style='font-size: 13px; font-weight: 600; color: #8AB4F8; margin-bottom: 6px;'>2. Manual Job Description (JD) Input</div>", unsafe_allow_html=True)
+        j_r1, j_r2 = st.columns(2)
+        with j_r1:
+            manual_role_in = st.text_input(
+                "Target Role Title (Optional - auto-detected if empty)",
+                value=st.session_state.get("manual_ats_role_in", ""),
+                placeholder="e.g. Senior GenAI / Cloud Architect",
+                key="manual_ats_role_widget"
+            )
+            st.session_state["manual_ats_role_in"] = manual_role_in
+        with j_r2:
+            manual_comp_in = st.text_input(
+                "Target Company Name (Optional)",
+                value=st.session_state.get("manual_ats_comp_in", ""),
+                placeholder="e.g. Google / Databricks / Target Corp",
+                key="manual_ats_comp_widget"
+            )
+            st.session_state["manual_ats_comp_in"] = manual_comp_in
+
+        up_jd_file = st.file_uploader(
+            "Or upload JD file (.txt / .md / .pdf)",
+            type=["txt", "md", "pdf", "docx"],
+            key="manual_ats_jd_uploader"
+        )
+        if up_jd_file is not None and st.session_state.get("manual_ats_last_jd_file") != f"{up_jd_file.name}_{up_jd_file.size}":
+            try:
+                r_jdup = requests.post(
+                    f"{API_BASE}/api/ats/parse-document",
+                    files={"file": (up_jd_file.name, up_jd_file.getvalue(), up_jd_file.type or "application/octet-stream")},
+                    headers=get_auth_headers(),
+                    timeout=30
+                )
+                if r_jdup.status_code == 200:
+                    st.session_state["manual_ats_jd_text"] = r_jdup.json().get("raw_text", "")
+                    st.session_state.pop("manual_ats_jd_widget", None)
+                    st.session_state["manual_ats_last_jd_file"] = f"{up_jd_file.name}_{up_jd_file.size}"
+            except Exception:
+                pass
+
+        manual_jd_val = st.text_area(
+            "Paste Complete Job Description (Responsibilities, Requirements, Preferred Skills)",
+            value=st.session_state.get("manual_ats_jd_text", ""),
+            height=210,
+            placeholder="Paste full JD text here... (minimum 30 characters)",
+            key="manual_ats_jd_widget"
+        )
+        st.session_state["manual_ats_jd_text"] = manual_jd_val
+
+    # -------------------------------------------------------------------------
+    # 2. TRIGGER REAL-WORLD PRO ATS EVALUATION WITH LIVE PROGRESS STREAMING
+    # -------------------------------------------------------------------------
+    run_col1, run_col2 = st.columns([1.4, 2.6])
+    with run_col1:
+        run_pro_btn = st.button("Run Real-World Pro ATS Check", type="primary", use_container_width=True, key="run_manual_pro_ats_btn")
+    with run_col2:
+        st.caption("Analyzes knockout gates, exact vs semantic keyword hits, STAR quantification, ATS parseability, and generates an AI Hiring Manager critique.")
+
+    if run_pro_btn:
+        if not (manual_jd_val or "").strip() or len(manual_jd_val.strip()) < 30:
+            st.warning("Please paste a valid Job Description (at least 30 characters) before running the ATS check.")
+        elif not (doc_md_val or "").strip() or len(doc_md_val.strip()) < 40:
+            st.warning("Please provide or upload a valid candidate document before running the ATS check.")
+        else:
+            with st.status("Initializing Real-World Pro ATS Audit...", expanded=True) as audit_status:
+                try:
+                    req_payload = {
+                        "candidate_markdown": doc_md_val,
+                        "jd_text": manual_jd_val,
+                        "role_title": manual_role_in,
+                        "company_name": manual_comp_in,
+                        "api_key": st.session_state.get("user_gemini_key")
+                    }
+                    r_eval = requests.post(
+                        f"{API_BASE}/api/ats/pro-evaluate-stream",
+                        json=req_payload,
+                        headers=get_auth_headers(),
+                        stream=True,
+                        timeout=90
+                    )
+                    if r_eval.status_code != 200:
+                        audit_status.update(label=f"ATS Check failed ({r_eval.status_code})", state="error")
+                        st.error(r_eval.text)
+                    else:
+                        final_report = None
+                        for raw_line in r_eval.iter_lines(decode_unicode=True):
+                            if not raw_line:
+                                continue
+                            try:
+                                ev = json.loads(raw_line)
+                            except Exception:
+                                continue
+                            if ev.get("type") == "status":
+                                step_lbl = ev.get("step", "Processing")
+                                detail_txt = ev.get("detail", "")
+                                audit_status.update(label=f"{step_lbl}...", state="running")
+                                st.write(f"**{step_lbl}**: {detail_txt}")
+                            elif ev.get("type") == "result":
+                                final_report = ev.get("report")
+
+                        if final_report:
+                            st.session_state["manual_ats_report"] = final_report
+                            parsed_job = dict(final_report["parsed_job_data"])
+                            parsed_job["ats_report"] = {
+                                "overall_score": final_report["overall_score"],
+                                "verdict": final_report["verdict"],
+                                "dimension_scores": final_report["dimension_scores"],
+                                "knockout_checks": final_report["knockout_checks"],
+                                "missing_must_haves": final_report["missing_must_haves"],
+                                "framing_opportunities": final_report["framing_opportunities"],
+                                "parseability_report": final_report["parseability_report"]
+                            }
+                            # Register in manual_ats_jobs so Tailor Workbench recognizes it immediately
+                            mj_list = [j for j in st.session_state.get("manual_ats_jobs", []) if j.get("job_id") != parsed_job["job_id"]]
+                            mj_list.insert(0, parsed_job)
+                            st.session_state["manual_ats_jobs"] = mj_list
+                            st.session_state[f"active_doc_md_{parsed_job['job_id']}"] = clean_markdown_links(doc_md_val)
+
+                            # Seed a lively opening message in the Pro ATS Chat
+                            m_chat_key = f"manual_ats_chat_{parsed_job['job_id']}"
+                            st.session_state[m_chat_key] = [
+                                {
+                                    "role": "assistant",
+                                    "content": (
+                                        f"### Pro ATS Evaluation Complete: **{final_report['overall_score']}%** — {final_report['verdict']}\n\n"
+                                        f"I audited your document against **{parsed_job['title']}** at **{parsed_job['company_name']}** via **{final_report.get('audit_engine', 'Pro ATS Engine')}**.\n\n"
+                                        f"- **Exact Matches**: {len(final_report['matched_keywords'])} skills\n"
+                                        f"- **Framing Wins Available**: {len(final_report['framing_opportunities'])}\n"
+                                        f"- **Missing Must-Haves**: {', '.join(final_report['missing_must_haves'][:6]) or 'None'}\n\n"
+                                        f"Ask me any question below about why you got this score, or tell me which bullets/skills to tailor and I will update your document in real time!"
+                                    )
+                                }
+                            ]
+                            audit_status.update(label=f"Pro ATS Audit Complete — {final_report['overall_score']}% ({final_report['verdict']})", state="complete", expanded=False)
+                except Exception as eval_ex:
+                    audit_status.update(label="ATS Check failed", state="error")
+                    st.error(f"Error executing ATS check: {eval_ex}")
+
+    # -------------------------------------------------------------------------
+    # 3. RENDER PRO ATS REPORT + INTERACTIVE CHAT + TAILOR BRIDGE
+    # -------------------------------------------------------------------------
+    report = st.session_state.get("manual_ats_report")
+    if not report:
+        return
+
+    parsed_jd = report["parsed_job_data"]
+    m_jid = parsed_jd["job_id"]
+    score_val = report["overall_score"]
+    score_col = "#81C995" if score_val >= 78 else ("#FDD663" if score_val >= 60 else "#F28B82")
+
+    st.markdown("---")
+    # Hero Scorecard + Connect to Document Tailor Workbench
+    hero_c1, hero_c2 = st.columns([2.2, 1.1])
+    with hero_c1:
+        render_html(f"""
+        <div style="background: #202534; border: 1px solid #2D3345; border-left: 4px solid {score_col}; border-radius: 6px; padding: 14px 18px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
+                <div>
+                    <span style="font-size: 11px; color: #9AA0A6; text-transform: uppercase; letter-spacing: 0.05em;">Real-World Enterprise ATS Verdict ({report.get('audit_engine', 'Pro ATS')})</span>
+                    <div style="font-size: 17px; font-weight: 600; color: #FFFFFF; margin-top: 2px;">{parsed_jd['title']} @ <span style="color: #8AB4F8;">{parsed_jd['company_name']}</span></div>
+                    <div style="font-size: 12px; color: {score_col}; font-weight: 500; margin-top: 2px;">{report['verdict']} | Required Exp: {parsed_jd.get('experience_asked', 'N/A')}</div>
+                </div>
+                <div style="text-align: right;">
+                    <span style="font-size: 10px; color: #9AA0A6; text-transform: uppercase;">ATS Score</span>
+                    <div style="font-size: 28px; font-weight: 700; color: {score_col}; line-height: 1;">{score_val}%</div>
+                </div>
+            </div>
+        </div>
+        """)
+
+    with hero_c2:
+        st.markdown("<div style='font-size: 11.5px; color: #9AA0A6; margin-bottom: 4px;'>Connect & Alter Document:</div>", unsafe_allow_html=True)
+        if st.button("Open in Document Tailor Workbench (Alter & Save)", type="primary", use_container_width=True, key="open_in_tailor_btn"):
+            doc_latest = clean_markdown_links(st.session_state.get("manual_ats_doc_md", ""))
+            enriched_job = dict(parsed_jd)
+            enriched_job["ats_report"] = {
+                "overall_score": report["overall_score"],
+                "verdict": report["verdict"],
+                "dimension_scores": report["dimension_scores"],
+                "knockout_checks": report["knockout_checks"],
+                "missing_must_haves": report["missing_must_haves"],
+                "framing_opportunities": report["framing_opportunities"],
+                "parseability_report": report["parseability_report"]
+            }
+            mj_list = [j for j in st.session_state.get("manual_ats_jobs", []) if j.get("job_id") != m_jid]
+            mj_list.insert(0, enriched_job)
+            st.session_state["manual_ats_jobs"] = mj_list
+            st.session_state[f"active_doc_md_{m_jid}"] = doc_latest
+            st.session_state["selected_tailor_job_id"] = m_jid
+            st.session_state["nav_selection"] = "Deep Analysis & Tailoring"
+            st.rerun()
+
+        save_c1, save_c2 = st.columns(2)
+        sanitized_manual_fn = sanitize_filename(parsed_jd["title"], parsed_jd["company_name"], "Manual_ATS")
+        with save_c1:
+            if st.button("Export Tailored PDF", type="secondary", use_container_width=True, key="manual_export_pdf"):
+                with st.spinner("Compiling ATS-compliant PDF..."):
+                    try:
+                        pdf_bytes = compile_markdown_to_pdf(
+                            md_text=st.session_state.get("manual_ats_doc_md", ""),
+                            role_title=parsed_jd["title"],
+                            company_name=parsed_jd["company_name"],
+                            portal="Manual_ATS"
+                        )
+                        st.session_state["manual_ats_pdf_ready"] = (sanitized_manual_fn, pdf_bytes)
+                    except Exception as ex:
+                        st.error(f"PDF Error: {ex}")
+        with save_c2:
+            if st.button("Save to Drive", type="secondary", use_container_width=True, key="manual_save_drive"):
+                with st.spinner("Uploading tailored PDF to Google Drive..."):
+                    try:
+                        r_drv = requests.post(
+                            f"{API_BASE}/api/tailor/drive-upload",
+                            json={
+                                "markdown_text": st.session_state.get("manual_ats_doc_md", ""),
+                                "role_title": parsed_jd["title"],
+                                "company_name": parsed_jd["company_name"],
+                                "portal": "Manual_ATS"
+                            },
+                            headers=get_auth_headers(),
+                            timeout=45
+                        )
+                        if r_drv.status_code == 200:
+                            drv_m = r_drv.json()
+                            if drv_m.get("drive_status") == "success":
+                                st.success(f"Saved to Google Drive ({drv_m.get('drive_folder_name')})!")
+                            else:
+                                st.info(f"Drive status: {drv_m.get('drive_status', 'Pending auth')}")
+                        else:
+                            st.error(r_drv.text)
+                    except Exception as ex:
+                        st.error(f"Drive Upload Error: {ex}")
+
+        if st.session_state.get("manual_ats_pdf_ready"):
+            fn_p, bytes_p = st.session_state["manual_ats_pdf_ready"]
+            st.download_button(
+                label=f"Download {fn_p}",
+                data=bytes_p,
+                file_name=fn_p,
+                mime="application/pdf",
+                use_container_width=True,
+                key="manual_dl_pdf_final"
+            )
+
+    # 6-Dimension Breakdown & Knockout Gates
+    st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #E8EAED; margin-top: 12px; margin-bottom: 6px;'>Dimension Breakdown & Hard Knockout Gates</div>", unsafe_allow_html=True)
+    dim_cols = st.columns(5)
+    for idx, (d_name, d_val) in enumerate(report["dimension_scores"].items()):
+        with dim_cols[idx % 5]:
+            st.metric(d_name, f"{d_val}%")
+            st.progress(min(100, max(0, int(round(d_val)))) / 100.0)
+
+    ko_html = "<div style='display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0 14px 0;'>"
+    for g in report.get("knockout_checks", []):
+        g_col = "#81C995" if g["status"] == "PASS" else ("#FDD663" if g["status"] == "WARN" else "#F28B82")
+        ko_html += (
+            f"<div style='background: #182030; border: 1px solid {g_col}; border-radius: 6px; padding: 8px 12px; flex: 1; min-width: 220px;'>"
+            f"<div style='font-size: 11px; font-weight: 700; color: {g_col};'>{g['gate']} — {g['status']}</div>"
+            f"<div style='font-size: 11.5px; color: #BDC1C6; margin-top: 2px;'>{g['detail']}</div>"
+            f"</div>"
+        )
+    ko_html += "</div>"
+    render_html(ko_html)
+
+    # Split: Detailed Multi-Perspective AI Review + Keywords | Interactive Pro ATS Chat
+    rep_col, chat_col = st.columns([1.05, 1.05], gap="large")
+
+    with rep_col:
+        st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #8AB4F8; margin-bottom: 6px;'>Multi-Perspective Pro ATS & Keyword Report</div>", unsafe_allow_html=True)
+
+        kw_tab1, kw_tab2, kw_tab3 = st.tabs([
+            f"AI Pro Audit",
+            f"Keyword Matrix ({len(report['matched_keywords'])} Hit / {len(report['missing_must_haves'])} Gap)",
+            f"Parseability & STAR Metrics"
+        ])
+        with kw_tab1:
+            st.markdown(report.get("ai_pro_review_markdown", ""))
+        with kw_tab2:
+            st.markdown("**Matched Exact Keywords:**")
+            st.write(", ".join(f"`{k}`" for k in report["matched_keywords"]) or "_None detected_")
+            st.markdown("**Semantic Framing Wins (You Already Have These Under Synonyms):**")
+            if report["framing_opportunities"]:
+                for f in report["framing_opportunities"]:
+                    st.markdown(f"- Candidate `{f['candidate_skill']}` -> Reframe explicitly as **`{f['jd_skill']}`**")
+            else:
+                st.write("_No synonym framing mismatches._")
+            st.markdown("**Missing Must-Have Keywords:**")
+            st.write(", ".join(f"`{k}`" for k in report["missing_must_haves"]) or "_Zero must-have gaps!_")
+            if report.get("missing_nice_to_haves"):
+                st.markdown("**Missing Preferred / Bonus Keywords:**")
+                st.write(", ".join(f"`{k}`" for k in report["missing_nice_to_haves"]))
+        with kw_tab3:
+            pr = report.get("parseability_report", {})
+            p_m1, p_m2, p_m3 = st.columns(3)
+            p_m1.metric("Word Count", pr.get("word_count", 0))
+            p_m2.metric("Quantified Bullets", f"{pr.get('quantification_pct', 0)}%")
+            p_m3.metric("Strong Action Verbs", f"{pr.get('action_verb_pct', 0)}%")
+            st.markdown("**Detected ATS Sections:** " + (", ".join(pr.get("sections_found", [])) or "None"))
+            if pr.get("parseability_issues"):
+                st.markdown("**ATS Parser Warnings:**")
+                for iss in pr["parseability_issues"]:
+                    st.markdown(f"- {iss}")
+            else:
+                st.success("Zero ATS parseability issues detected.")
+
+    with chat_col:
+        st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #81C995; margin-bottom: 4px;'>Live Pro ATS Interactive Chat & Document Tailor</div>", unsafe_allow_html=True)
+        st.caption("Ask about any perspective (Recruiter view, Hiring Manager risks, bullet rewrites), or instruct edits to update your document before saving.")
+
+        qb1, qb2 = st.columns(2)
+        with qb1:
+            p_btn_why = st.button("Explain Score & All Risks", key=f"m_ats_why_{m_jid}", use_container_width=True)
+            p_btn_syn = st.button("Apply Framing Synonyms", key=f"m_ats_syn_{m_jid}", use_container_width=True)
+        with qb2:
+            p_btn_miss = st.button("Fix Missing Must-Haves Safely", key=f"m_ats_miss_{m_jid}", use_container_width=True)
+            p_btn_star = st.button("Strengthen Summary & Bullets", key=f"m_ats_star_{m_jid}", use_container_width=True)
+
+        m_chat_key = f"manual_ats_chat_{m_jid}"
+        if m_chat_key not in st.session_state:
+            st.session_state[m_chat_key] = []
+
+        m_chat_box = st.container(height=420)
+        with m_chat_box:
+            for msg in st.session_state[m_chat_key]:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+
+        user_m_prompt = st.chat_input(
+            f"Ask Pro ATS Coach about {parsed_jd['title']} or instruct edits (e.g. 'Rewrite Corent bullets for Kubernetes')...",
+            key=f"m_ats_chat_in_{m_jid}"
+        )
+
+        quick_m_prompt = None
+        if p_btn_why:
+            quick_m_prompt = f"Give me a complete recruiter and hiring manager breakdown of why I scored {score_val}%, all knockout risks, and exact priority fixes."
+        elif p_btn_syn:
+            quick_m_prompt = "Apply framing synonyms to match the target JD terminology without fabricating any experience."
+        elif p_btn_miss:
+            miss_list = ", ".join(report["missing_must_haves"][:5]) or "target requirements"
+            quick_m_prompt = f"Review my missing must-haves ({miss_list}). Tell me which ones align with my real background and update my Core Technical Skills or summary carefully."
+        elif p_btn_star:
+            quick_m_prompt = f"Tune summary for {parsed_jd['company_name']} and strengthen my weakest experience bullets with stronger STAR action verbs and metrics."
+
+        active_m_prompt = user_m_prompt or quick_m_prompt
+        if active_m_prompt:
+            st.session_state[m_chat_key].append({"role": "user", "content": active_m_prompt})
+            with m_chat_box:
+                with st.chat_message("user"):
+                    st.markdown(active_m_prompt)
+
+                with st.chat_message("assistant"):
+                    chat_job_ctx = dict(parsed_jd)
+                    chat_job_ctx["ats_report"] = {
+                        "overall_score": report["overall_score"],
+                        "verdict": report["verdict"],
+                        "dimension_scores": report["dimension_scores"],
+                        "knockout_checks": report["knockout_checks"],
+                        "missing_must_haves": report["missing_must_haves"],
+                        "framing_opportunities": report["framing_opportunities"],
+                        "parseability_report": report["parseability_report"]
+                    }
+                    chat_payload = {
+                        "message": active_m_prompt,
+                        "history": [{"role": m["role"], "content": m["content"]} for m in st.session_state[m_chat_key][:-1]],
+                        "job_data": chat_job_ctx,
+                        "existing_markdown": st.session_state.get("manual_ats_doc_md", ""),
+                        "api_key": st.session_state.get("user_gemini_key")
+                    }
+                    with st.spinner("Pro ATS Agent analyzing document & streaming response..."):
+                        m_reply = st.write_stream(stream_agent_chat_response(chat_payload))
+                    st.session_state[m_chat_key].append({"role": "assistant", "content": m_reply})
+
+                    if "_pending_new_doc" in st.session_state:
+                        updated_clean = clean_markdown_links(st.session_state.pop("_pending_new_doc"))
+                        st.session_state["manual_ats_doc_md"] = updated_clean
+                        st.session_state.pop("manual_ats_doc_editor", None)
+                        st.session_state[f"active_doc_md_{m_jid}"] = updated_clean
+                        st.success("Candidate document updated! Click 'Open in Document Tailor Workbench' or export PDF directly.")
+                        st.rerun()
 
 # -----------------------------------------------------------------------------
 # Component: Admin Job Sync Engine Module
