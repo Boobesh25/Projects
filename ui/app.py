@@ -5184,113 +5184,133 @@ def inject_instant_button_spinner():
     """
     Attaches a zero-latency capture-phase click listener on window.parent.document
     so every clicked button, tab, or sidebar item immediately displays an animated
-    inline spinner and header activity badge until the next render finishes.
+    inline spinner and centered loader until page loading finishes cleanly.
     """
+    render_ts = time.time_ns()
     components.html(
-        """
+        f"""
+        <!-- render:{render_ts} -->
         <script>
-        (function() {
+        (function() {{
             const pWin = window.parent;
             const pDoc = pWin.document;
             if (!pDoc) return;
 
-            if (!pDoc.getElementById("jr-spinner-style")) {
-                const st = pDoc.createElement("style");
+            let st = pDoc.getElementById("jr-spinner-style");
+            if (!st) {{
+                st = pDoc.createElement("style");
                 st.id = "jr-spinner-style";
-                st.textContent = `
-                    @keyframes jrSpinParent {
-                        0% { transform: rotate(0deg); }
-                        100% { transform: rotate(360deg); }
-                    }
-                    .jr-btn-spinner {
-                        display: inline-block !important;
-                        width: 13px !important;
-                        height: 13px !important;
-                        border: 2px solid rgba(255, 255, 255, 0.35) !important;
-                        border-top-color: #FFFFFF !important;
-                        border-radius: 50% !important;
-                        animation: jrSpinParent 0.65s linear infinite !important;
-                        margin-right: 7px !important;
-                        vertical-align: middle !important;
-                        flex-shrink: 0 !important;
-                    }
-                    #jr-live-pill {
-                        position: fixed;
-                        top: 9px;
-                        right: 18px;
-                        z-index: 100008;
-                        display: none;
-                        align-items: center;
-                        gap: 8px;
-                        background: #182235;
-                        border: 1px solid #3B82F6;
-                        color: #93C5FD;
-                        padding: 4px 12px;
-                        border-radius: 6px;
-                        font-size: 12px;
-                        font-weight: 500;
-                        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-                    }
-                `;
                 pDoc.head.appendChild(st);
-            }
+            }}
+            st.textContent = `
+                @keyframes jrSpinParent {{
+                    0% {{ transform: rotate(0deg); }}
+                    100% {{ transform: rotate(360deg); }}
+                }}
+                .jr-btn-spinner {{
+                    display: inline-block !important;
+                    width: 13px !important;
+                    height: 13px !important;
+                    border: 2px solid rgba(255, 255, 255, 0.35) !important;
+                    border-top-color: #FFFFFF !important;
+                    border-radius: 50% !important;
+                    animation: jrSpinParent 0.65s linear infinite !important;
+                    margin-right: 7px !important;
+                    vertical-align: middle !important;
+                    flex-shrink: 0 !important;
+                }}
+                #jr-live-pill {{
+                    position: fixed !important;
+                    top: 50% !important;
+                    left: 50% !important;
+                    transform: translate(-50%, -50%) !important;
+                    z-index: 100008 !important;
+                    display: none;
+                    align-items: center !important;
+                    justify-content: center !important;
+                    gap: 10px !important;
+                    background: rgba(20, 27, 41, 0.96) !important;
+                    border: 1px solid #3B82F6 !important;
+                    color: #E8EAED !important;
+                    padding: 12px 22px !important;
+                    border-radius: 10px !important;
+                    font-size: 13px !important;
+                    font-weight: 500 !important;
+                    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55) !important;
+                    pointer-events: none !important;
+                    max-width: 90vw !important;
+                    white-space: nowrap !important;
+                }}
+            `;
 
             let pill = pDoc.getElementById("jr-live-pill");
-            if (!pill) {
+            if (!pill) {{
                 pill = pDoc.createElement("div");
                 pill.id = "jr-live-pill";
-                pill.innerHTML = '<span class="jr-btn-spinner" style="margin-right:0!important;border-top-color:#60A5FA!important;"></span><span id="jr-live-pill-txt">Loading...</span>';
+                pill.innerHTML = '<span class="jr-btn-spinner" style="width:16px!important;height:16px!important;margin-right:0!important;border-top-color:#60A5FA!important;"></span><span id="jr-live-pill-txt">Loading...</span>';
                 pDoc.body.appendChild(pill);
-            }
+            }}
 
-            function clearSpinners() {
+            function isAppRunning() {{
+                const app = pDoc.querySelector(".stApp");
+                const state = app ? app.getAttribute("data-test-script-state") : "";
+                if (state === "running") return true;
+                if (state === "notRunning") return false;
+                const sw = pDoc.querySelector('[data-testid="stStatusWidget"]');
+                if (sw) {{
+                    const stopBtn = sw.querySelector('button');
+                    if (stopBtn && /stop/i.test(stopBtn.innerText || "")) return true;
+                }}
+                return false;
+            }}
+
+            function clearSpinners() {{
                 pDoc.querySelectorAll(".jr-btn-spinner-dynamic").forEach(el => el.remove());
                 pDoc.querySelectorAll(".jr-btn-active").forEach(el => el.classList.remove("jr-btn-active"));
                 const p = pDoc.getElementById("jr-live-pill");
                 if (p) p.style.display = "none";
-            }
+                if (pWin.__jrPollTimer) {{
+                    clearInterval(pWin.__jrPollTimer);
+                    pWin.__jrPollTimer = null;
+                }}
+                pWin.__jrSeenRunning = false;
+            }}
+
+            // Every completed Python render clears any stale loader from the prior action
+            setTimeout(function() {{
+                if (!isAppRunning()) clearSpinners();
+            }}, 80);
 
             if (pWin.__jrBtnHooked) return;
             pWin.__jrBtnHooked = true;
+            pWin.__jrSeenRunning = false;
+            pWin.__jrIdleStreak = 0;
 
-            let seenRunning = false;
-            let fallbackTimer = null;
-            let pollTimer = null;
-
-            function isAppRunning() {
-                const app = pDoc.querySelector(".stApp");
-                const state = app ? app.getAttribute("data-test-script-state") : "";
-                if (state === "running") return true;
-                const sw = pDoc.querySelector('[data-testid="stStatusWidget"]');
-                if (sw && /running/i.test(sw.innerText || "")) return true;
-                return false;
-            }
-
-            function attachSpinnerTo(target) {
+            function attachSpinnerTo(target) {{
                 if (!target || target.querySelector(".jr-btn-spinner-dynamic")) return;
                 const sp = pDoc.createElement("span");
                 sp.className = "jr-btn-spinner jr-btn-spinner-dynamic";
                 target.prepend(sp);
                 target.classList.add("jr-btn-active");
-            }
+            }}
 
-            function startWatcher() {
-                if (pollTimer) clearInterval(pollTimer);
-                pollTimer = setInterval(function() {
-                    if (isAppRunning()) {
-                        seenRunning = true;
-                        const p = pDoc.getElementById("jr-live-pill");
-                        if (p) p.style.display = "inline-flex";
-                    } else if (seenRunning) {
-                        seenRunning = false;
-                        clearInterval(pollTimer);
-                        pollTimer = null;
-                        clearSpinners();
-                    }
-                }, 200);
-            }
+            function startWatcher() {{
+                if (pWin.__jrPollTimer) clearInterval(pWin.__jrPollTimer);
+                pWin.__jrIdleStreak = 0;
+                pWin.__jrPollTimer = setInterval(function() {{
+                    if (isAppRunning()) {{
+                        pWin.__jrSeenRunning = true;
+                        pWin.__jrIdleStreak = 0;
+                    }} else {{
+                        pWin.__jrIdleStreak += 1;
+                        if (pWin.__jrSeenRunning || pWin.__jrIdleStreak >= 7) {{
+                            clearSpinners();
+                        }}
+                    }}
+                }}, 180);
+            }}
 
-            pDoc.addEventListener("click", function(e) {
+            pDoc.addEventListener("click", function(e) {{
                 const rawTarget = e.target;
                 if (!rawTarget || !rawTarget.closest) return;
 
@@ -5305,44 +5325,34 @@ def inject_instant_button_spinner():
                 if (rawTarget.closest('div[data-testid="stDownloadButton"]')) return;
 
                 attachSpinnerTo(btn);
-                seenRunning = isAppRunning();
+                pWin.__jrSeenRunning = isAppRunning();
 
                 const lbl = (btn.innerText || "").trim().slice(0, 28);
                 const p = pDoc.getElementById("jr-live-pill");
                 const pTxt = pDoc.getElementById("jr-live-pill-txt");
-                if (p && pTxt) {
-                    pTxt.textContent = lbl ? ("Working: " + lbl + "...") : "Working...";
+                if (p && pTxt) {{
+                    pTxt.textContent = lbl ? ("Working: " + lbl + "...") : "Loading...";
                     p.style.display = "inline-flex";
-                }
+                }}
 
                 startWatcher();
-                if (fallbackTimer) clearTimeout(fallbackTimer);
-                fallbackTimer = setTimeout(function() {
-                    if (!seenRunning && !isAppRunning()) {
-                        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-                        clearSpinners();
-                    }
-                }, 1500);
-            }, true);
+            }}, true);
 
-            const observer = new MutationObserver(function() {
-                if (isAppRunning()) {
-                    seenRunning = true;
-                    const p = pDoc.getElementById("jr-live-pill");
-                    if (p) p.style.display = "inline-flex";
-                } else if (seenRunning) {
-                    seenRunning = false;
-                    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            const observer = new MutationObserver(function() {{
+                if (isAppRunning()) {{
+                    pWin.__jrSeenRunning = true;
+                    pWin.__jrIdleStreak = 0;
+                }} else if (pWin.__jrSeenRunning) {{
                     clearSpinners();
-                }
-            });
+                }}
+            }});
 
             const appEl = pDoc.querySelector(".stApp");
-            if (appEl) {
-                observer.observe(appEl, { attributes: true, attributeFilter: ["data-test-script-state"] });
-            }
-            observer.observe(pDoc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-test-script-state"] });
-        })();
+            if (appEl) {{
+                observer.observe(appEl, {{ attributes: true, attributeFilter: ["data-test-script-state"] }});
+            }}
+            observer.observe(pDoc.body, {{ childList: true, subtree: true, attributes: true, attributeFilter: ["data-test-script-state"] }});
+        }})();
         </script>
         """,
         height=0,
