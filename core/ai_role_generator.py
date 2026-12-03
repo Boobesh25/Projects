@@ -19,16 +19,18 @@ import requests
 GEMINI_PREFERRED_MODELS: Tuple[str, ...] = (
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
-    "gemini-2.5-pro",
 )
 
 
 def discover_gemini_models(api_key: str, timeout: int = 8) -> Tuple[List[str], Optional[str]]:
     """
     Queries Google AI Studio /v1beta/models for the caller's API key and returns
-    active text-generation Gemini models ordered by speed & compatibility.
+    active text-generation Gemini models ordered by capability, recency, and speed.
+    Excludes retired gemini-1.0 / gemini-1.5 models explicitly.
     """
     clean_key = (api_key or "").strip()
     if not clean_key:
@@ -54,11 +56,16 @@ def discover_gemini_models(api_key: str, timeout: int = 8) -> Tuple[List[str], O
                     name
                     and "gemini" in low
                     and "generateContent" in methods
+                    and not any(dep in low for dep in ("gemini-1.0", "gemini-1.5", "gemini-pro-vision"))
                     and not any(bad in low for bad in ("embedding", "imagen", "veo", "aqa", "tts", "audio", "robotics", "computer-use"))
                 ):
                     active.append(name)
             if active:
+                # Prefer any newly launched gemini-3* / gemini-2.5* flash models first
                 ordered: List[str] = [pm for pm in GEMINI_PREFERRED_MODELS if pm in active]
+                for am in active:
+                    if am not in ordered and any(v in am.lower() for v in ("gemini-3", "gemini-2.5")) and "flash" in am.lower():
+                        ordered.insert(0, am)
                 for am in active:
                     if am not in ordered and ("flash" in am.lower() or "pro" in am.lower()):
                         ordered.append(am)

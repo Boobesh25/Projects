@@ -107,8 +107,11 @@ Respond ONLY in valid, parseable JSON with this exact schema:
         return {"error": "Unhandled provider", "status": "failed"}
 
     def _call_gemini(self, prompt: str) -> Dict[str, Any]:
-        """Calls Google AI Studio via REST API or official SDK"""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={self.api_key}"
+        """Calls Google AI Studio via latest active Gemini models."""
+        try:
+            from core.ai_role_generator import post_gemini_generate
+        except ImportError:
+            from ai_role_generator import post_gemini_generate
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -116,13 +119,9 @@ Respond ONLY in valid, parseable JSON with this exact schema:
                 "temperature": 0.2
             }
         }
-        r = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=20)
-        if r.status_code != 200:
-            # Fallback to gemini-1.5-flash
-            url_fallback = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={self.api_key}"
-            r = requests.post(url_fallback, json=payload, headers={"Content-Type": "application/json"}, timeout=20)
-            if r.status_code != 200:
-                raise RuntimeError(f"Gemini API error (HTTP {r.status_code}): {r.text}")
+        r, _, err_msg = post_gemini_generate(self.api_key, payload, timeout=20)
+        if r is None or r.status_code != 200:
+            raise RuntimeError(err_msg or "Gemini API error")
 
         resp_data = r.json()
         raw_text = resp_data["candidates"][0]["content"]["parts"][0]["text"]

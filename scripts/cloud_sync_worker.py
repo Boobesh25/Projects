@@ -507,13 +507,12 @@ def update_sync_state(sync_id, status, stage, progress_pct, total_ingested, new_
         pass
 
 # ---------------------------------------------------------------------------
-# STAGE 2: DUAL AI EXTRACTION & ENRICHMENT (GEMINI 2.0 FLASH + GROQ FALLBACK)
+# STAGE 2: DUAL AI EXTRACTION & ENRICHMENT (LATEST GEMINI FLASH + GROQ FALLBACK)
 # ---------------------------------------------------------------------------
 def _call_gemini_extraction(prompt):
     g_key = get_effective_gemini_key()
     if not g_key:
         return None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={g_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -521,20 +520,22 @@ def _call_gemini_extraction(prompt):
             "temperature": 0.1
         }
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            return parsed
-    except Exception as e:
-        return None
+    for model_name in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={g_key}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(text)
+        except Exception:
+            continue
+    return None
 
 def _call_groq_extraction(prompt):
     if not GROQ_API_KEY:

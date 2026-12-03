@@ -1934,6 +1934,27 @@ def render_deep_analysis_tab(user_email: str, user_name: str):
         )
         render_html(preview_html)
 
+def _validate_llm_key_live(provider: str, api_key: str) -> tuple:
+    """Validates key via backend /api/user/validate-key first (fresh container), reloading local module if offline."""
+    active_api = st.session_state.get("api_base_url", API_BASE).rstrip("/")
+    clean_k = (api_key or "").strip()
+    try:
+        r_val = requests.post(
+            f"{active_api}/api/user/validate-key",
+            json={"api_key": clean_k, "provider": (provider or "").lower()},
+            timeout=12,
+        )
+        if r_val.status_code == 200:
+            data = r_val.json()
+            return bool(data.get("valid")), str(data.get("message", ""))
+    except Exception:
+        pass
+    import importlib
+    import core.ai_role_generator as _arg_mod
+    importlib.reload(_arg_mod)
+    return _arg_mod.AIRoleGenerator.validate_llm_key(provider, clean_k)
+
+
 # -----------------------------------------------------------------------------
 # Auth / Sign-In View (JobRadar Console Style)
 # -----------------------------------------------------------------------------
@@ -2282,7 +2303,7 @@ def render_main_dashboard():
                 if test_key_btn or (user_llm_key and not st.session_state.get("gemini_key_validated")):
                     if user_llm_key and user_llm_key.strip():
                         with st.spinner(f"Validating key live with {onboard_provider}..."):
-                            is_valid, v_msg = AIRoleGenerator.validate_llm_key(onboard_provider, user_llm_key.strip())
+                            is_valid, v_msg = _validate_llm_key_live(onboard_provider, user_llm_key.strip())
                             if is_valid:
                                 st.session_state.gemini_key_validated = True
                                 st.session_state.gemini_api_key = user_llm_key.strip()
@@ -3181,7 +3202,7 @@ def render_main_dashboard():
         if st.button("Test & Save API Configuration", type="primary"):
             if g_key and g_key.strip():
                 with st.spinner(f"Testing key live with {set_provider}..."):
-                    is_valid, v_msg = AIRoleGenerator.validate_llm_key(set_provider, g_key.strip())
+                    is_valid, v_msg = _validate_llm_key_live(set_provider, g_key.strip())
                     if is_valid:
                         try:
                             r = requests.post(
