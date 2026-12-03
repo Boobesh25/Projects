@@ -11,6 +11,7 @@ Provides REST endpoints for:
 
 import os
 import sys
+import uuid
 import asyncio
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -556,14 +557,12 @@ async def add_custom_company(
         "id": new_job.id
     }
 
-@app.post("/api/analyze")
-async def analyze_jobs(
-    req: RunAnalysisRequest,
-    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
-    session: AsyncSession = Depends(get_db_session)
-):
-    """Runs match analysis between candidate's YAML profile and selected jobs."""
-    user_id = user_payload["sub"]
+_BACKGROUND_ANALYSIS_STATE: Dict[str, Dict[str, Any]] = {}
+_BACKGROUND_ANALYSIS_TASKS: Dict[str, asyncio.Task] = {}
+
+
+async def _load_user_analysis_context(user_id: str, session: AsyncSession) -> Dict[str, Any]:
+    """Loads candidate profile, markdown document, API credentials, and detected domain for analysis."""
     stmt = select(CandidateProfile).where(CandidateProfile.user_id == user_id)
     res = await session.execute(stmt)
     profile = res.scalar_one_or_none()
@@ -573,20 +572,222 @@ async def analyze_jobs(
     user = await session.scalar(select(User).where(User.id == user_id))
     user_key = user.api_key if user else None
     user_endpoint = user.llm_endpoint if user else None
+    user_email = user.email if user else ""
+
+    try:
+        from core.profile_optimizer import get_candidate_base_markdown
+    except ImportError:
+        from profile_optimizer import get_candidate_base_markdown
+    candidate_md = get_candidate_base_markdown(user_email, profile.profile_yaml)
 
     from analyzer.matcher import JobMatcher
     cand_domain = JobMatcher.detect_role_domain(profile.professional_title, " ".join(profile.verified_skills or []))
+    return {
+        "profile_yaml": profile.profile_yaml,
+        "candidate_markdown": candidate_md,
+        "user_email": user_email,
+        "user_key": user_key,
+        "user_endpoint": user_endpoint,
+        "cand_domain": cand_domain,
+    }
+
+
+async def _execute_background_pro_analysis(
+    user_id: str,
+    task_id: str,
+    req: RunAnalysisRequest,
+    ctx: Dict[str, Any]
+):
+    """Runs Pro ATS analysis across all matching jobs asynchronously, updating incremental state."""
+    state = _BACKGROUND_ANALYSIS_STATE.get(user_id)
+    if not state or state.get("task_id") != task_id:
+        return
+
+    def _on_progress(prog: Dict[str, Any]):
+        cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
+        if not cur or cur.get("task_id") != task_id:
+            return
+        total_v = int(prog.get("total", cur.get("total", 0)) or 0)
+        comp_v = int(prog.get("completed", cur.get("completed", 0)) or 0)
+        pct = int(round((comp_v / total_v) * 100)) if total_v > 0 else 0
+        cur["total"] = total_v
+        cur["completed"] = comp_v
+        cur["progress_pct"] = min(99, pct) if cur.get("status") == "RUNNING" else 100
+        cur["stage"] = prog.get("stage", cur.get("stage", "Evaluating..."))
+        cur["current_company"] = prog.get("current_company", cur.get("current_company", ""))
+        cur["exact_matches_count"] = prog.get("exact_matches_count", cur.get("exact_matches_count", 0))
+        cur["action_needed_count"] = prog.get("action_needed_count", cur.get("action_needed_count", 0))
+        cur["cross_domain_count"] = prog.get("cross_domain_count", cur.get("cross_domain_count", 0))
+        cur["divergent_count"] = prog.get("divergent_count", cur.get("divergent_count", 0))
+        cur["no_openings_count"] = prog.get("no_openings_count", cur.get("no_openings_count", 0))
+        batch_new = prog.get("new_items") or []
+        if batch_new:
+            cur["items_stream"].extend(batch_new)
+
+    try:
+        session_factory = get_session_factory()
+        async with session_factory() as bg_session:
+            final_dict = await CompanyService.run_analysis(
+                session=bg_session,
+                user_id=user_id,
+                profile_yaml_str=ctx["profile_yaml"],
+                selected_companies=req.selected_companies,
+                selected_group=req.selected_group,
+                selected_channel=req.selected_channel,
+                candidate_domain=ctx["cand_domain"],
+                api_key=ctx["user_key"],
+                llm_endpoint=ctx["user_endpoint"],
+                candidate_markdown=ctx["candidate_markdown"],
+                user_email=ctx["user_email"],
+                progress_callback=_on_progress,
+            )
+
+        cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
+        if cur and cur.get("task_id") == task_id:
+            cur["status"] = "COMPLETED"
+            cur["progress_pct"] = 100
+            cur["total"] = final_dict.get("total_analyzed", len(cur["items_stream"]))
+            cur["completed"] = len(final_dict.get("all_results", cur["items_stream"]))
+            cur["stage"] = f"Pro ATS Audit Completed across {cur['completed']} position(s)."
+            cur["exact_matches_count"] = final_dict.get("exact_matches_count", 0)
+            cur["action_needed_count"] = final_dict.get("action_needed_count", 0)
+            cur["cross_domain_count"] = final_dict.get("cross_domain_count", 0)
+            cur["divergent_count"] = final_dict.get("divergent_count", 0)
+            cur["no_openings_count"] = final_dict.get("no_openings_count", 0)
+    except asyncio.CancelledError:
+        cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
+        if cur and cur.get("task_id") == task_id:
+            cur["status"] = "CANCELLED"
+            cur["stage"] = "Analysis superseded by a newer request."
+    except Exception as ex:
+        cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
+        if cur and cur.get("task_id") == task_id:
+            cur["status"] = "FAILED"
+            cur["error"] = str(ex)
+            cur["stage"] = f"Analysis error: {ex}"
+
+
+@app.post("/api/analyze/start", status_code=status.HTTP_202_ACCEPTED)
+async def start_background_analysis(
+    req: RunAnalysisRequest,
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """
+    Non-blocking endpoint: starts Pro ATS evaluation across all selected/available jobs
+    in the background and immediately returns a task handle for incremental polling.
+    """
+    user_id = user_payload["sub"]
+    ctx = await _load_user_analysis_context(user_id, session)
+
+    prior_task = _BACKGROUND_ANALYSIS_TASKS.get(user_id)
+    if prior_task and not prior_task.done():
+        prior_task.cancel()
+
+    task_id = f"AN-{uuid.uuid4().hex[:8]}"
+    _BACKGROUND_ANALYSIS_STATE[user_id] = {
+        "task_id": task_id,
+        "status": "RUNNING",
+        "stage": "Preparing candidate profile & Pro ATS scorecard engine...",
+        "current_company": "",
+        "total": 0,
+        "completed": 0,
+        "progress_pct": 0,
+        "exact_matches_count": 0,
+        "action_needed_count": 0,
+        "cross_domain_count": 0,
+        "divergent_count": 0,
+        "no_openings_count": 0,
+        "items_stream": [],
+        "error": None,
+    }
+    _BACKGROUND_ANALYSIS_TASKS[user_id] = asyncio.create_task(
+        _execute_background_pro_analysis(user_id, task_id, req, ctx)
+    )
+    return {
+        "task_id": task_id,
+        "status": "RUNNING",
+        "stage": "Background Pro ATS evaluation started.",
+        "total": 0,
+        "completed": 0,
+        "progress_pct": 0,
+    }
+
+
+@app.get("/api/analyze/status")
+async def get_background_analysis_status(
+    since_index: int = Query(0, ge=0),
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload)
+):
+    """
+    Returns live progress metrics and only the newly evaluated items from since_index onwards
+    so the UI can render results incrementally without freezing or blocking user navigation.
+    """
+    user_id = user_payload["sub"]
+    cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
+    if not cur:
+        return {
+            "task_id": None,
+            "status": "IDLE",
+            "stage": "Ready",
+            "current_company": "",
+            "total": 0,
+            "completed": 0,
+            "progress_pct": 0,
+            "exact_matches_count": 0,
+            "action_needed_count": 0,
+            "cross_domain_count": 0,
+            "divergent_count": 0,
+            "no_openings_count": 0,
+            "next_index": 0,
+            "new_items": [],
+            "error": None,
+        }
+
+    stream_list = cur.get("items_stream") or []
+    safe_idx = min(since_index, len(stream_list))
+    new_items = stream_list[safe_idx:]
+    return {
+        "task_id": cur.get("task_id"),
+        "status": cur.get("status", "IDLE"),
+        "stage": cur.get("stage", ""),
+        "current_company": cur.get("current_company", ""),
+        "total": cur.get("total", 0),
+        "completed": cur.get("completed", 0),
+        "progress_pct": cur.get("progress_pct", 0),
+        "exact_matches_count": cur.get("exact_matches_count", 0),
+        "action_needed_count": cur.get("action_needed_count", 0),
+        "cross_domain_count": cur.get("cross_domain_count", 0),
+        "divergent_count": cur.get("divergent_count", 0),
+        "no_openings_count": cur.get("no_openings_count", 0),
+        "next_index": len(stream_list),
+        "new_items": new_items,
+        "error": cur.get("error"),
+    }
+
+
+@app.post("/api/analyze")
+async def analyze_jobs(
+    req: RunAnalysisRequest,
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """Runs Pro ATS match analysis between candidate's document/YAML profile and selected jobs."""
+    user_id = user_payload["sub"]
+    ctx = await _load_user_analysis_context(user_id, session)
 
     analysis_dict = await CompanyService.run_analysis(
         session=session,
         user_id=user_id,
-        profile_yaml_str=profile.profile_yaml,
+        profile_yaml_str=ctx["profile_yaml"],
         selected_companies=req.selected_companies,
         selected_group=req.selected_group,
         selected_channel=req.selected_channel,
-        candidate_domain=cand_domain,
-        api_key=user_key,
-        llm_endpoint=user_endpoint
+        candidate_domain=ctx["cand_domain"],
+        api_key=ctx["user_key"],
+        llm_endpoint=ctx["user_endpoint"],
+        candidate_markdown=ctx["candidate_markdown"],
+        user_email=ctx["user_email"]
     )
 
     return analysis_dict

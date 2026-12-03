@@ -338,19 +338,13 @@ class ProATSAuditEngine:
         }
 
     @staticmethod
-    def evaluate_pro_ats(
+    def prepare_candidate_context(
         candidate_markdown: str,
-        jd_text: str,
-        role_title: str = "",
-        company_name: str = "",
         candidate_profile_yaml: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Computes comprehensive 6-dimension real-world ATS score and knockout gate checks."""
+        """Precomputes candidate profile dict, JobMatcher, skills, lines, and ATS structure audit once for batch runs."""
         clean_doc = clean_markdown_links(candidate_markdown or "")
-        parsed_jd = ProATSAuditEngine.parse_manual_jd(jd_text, role_title, company_name)
-
-        # Build / merge candidate profile dictionary for JobMatcher
-        if candidate_profile_yaml and not candidate_markdown.strip():
+        if candidate_profile_yaml:
             import yaml
             prof_dict = yaml.safe_load(candidate_profile_yaml) or {}
             cand_skills = DocumentProfileAnalyzer._collect_skills_from_dict(prof_dict)
@@ -359,15 +353,74 @@ class ProATSAuditEngine:
                 clean_doc,
                 user_name="Candidate"
             )
-
         matcher = JobMatcher(prof_dict)
-        cand_skill_set: Set[str] = set(s.lower() for s in (cand_skills or []) + list(matcher.verified_skills or []))
-        doc_lower = clean_doc.lower()
+        base_skill_set: Set[str] = set(s.lower() for s in (cand_skills or []) + list(matcher.verified_skills or []))
+        structure_audit = ProATSAuditEngine._audit_parseability_and_impact(clean_doc)
+        lines_with_sec = ProATSAuditEngine._extract_lines_with_sections(clean_doc)
+        return {
+            "clean_doc": clean_doc,
+            "doc_lower": clean_doc.lower(),
+            "prof_dict": prof_dict,
+            "matcher": matcher,
+            "base_skill_set": base_skill_set,
+            "structure_audit": structure_audit,
+            "lines_with_sec": lines_with_sec,
+        }
+
+    @staticmethod
+    def evaluate_pro_ats(
+        candidate_markdown: str,
+        jd_text: str,
+        role_title: str = "",
+        company_name: str = "",
+        candidate_profile_yaml: Optional[str] = None,
+        precomputed_context: Optional[Dict[str, Any]] = None,
+        parsed_jd_override: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Computes comprehensive 6-dimension real-world ATS score and knockout gate checks."""
+        if precomputed_context is not None:
+            clean_doc = precomputed_context["clean_doc"]
+            doc_lower = precomputed_context["doc_lower"]
+            matcher = precomputed_context["matcher"]
+            cand_skill_set: Set[str] = set(precomputed_context["base_skill_set"])
+            structure_audit = precomputed_context["structure_audit"]
+            lines_with_sec = precomputed_context.get("lines_with_sec")
+        else:
+            clean_doc = clean_markdown_links(candidate_markdown or "")
+            doc_lower = clean_doc.lower()
+            if candidate_profile_yaml and not (candidate_markdown or "").strip():
+                import yaml
+                prof_dict = yaml.safe_load(candidate_profile_yaml) or {}
+                cand_skills = DocumentProfileAnalyzer._collect_skills_from_dict(prof_dict)
+            else:
+                _, cand_skills, prof_dict = DocumentProfileAnalyzer.generate_yaml_profile(
+                    clean_doc,
+                    user_name="Candidate"
+                )
+            matcher = JobMatcher(prof_dict)
+            cand_skill_set = set(s.lower() for s in (cand_skills or []) + list(matcher.verified_skills or []))
+            structure_audit = ProATSAuditEngine._audit_parseability_and_impact(clean_doc)
+            lines_with_sec = None
+
+        if parsed_jd_override is not None:
+            parsed_jd = dict(parsed_jd_override)
+            parsed_jd.setdefault("title", role_title or "Target Role")
+            parsed_jd.setdefault("company_name", company_name or "Target Company")
+            parsed_jd.setdefault("location", "Not Specified")
+            parsed_jd.setdefault("min_exp", None)
+            parsed_jd.setdefault("max_exp", None)
+            parsed_jd.setdefault("experience_asked", "Not Specified")
+            parsed_jd.setdefault("must_have_skills", [])
+            parsed_jd.setdefault("nice_to_have_skills", [])
+            parsed_jd.setdefault("skills_required", [])
+            parsed_jd.setdefault("raw_description", jd_text or "")
+        else:
+            parsed_jd = ProATSAuditEngine.parse_manual_jd(jd_text, role_title, company_name)
 
         # Also harvest any skill literal present directly in the candidate markdown
         for s in parsed_jd["skills_required"]:
-            if re.search(rf"(?<![a-z0-9]){re.escape(s.lower())}(?![a-z0-9])", doc_lower):
-                cand_skill_set.add(s.lower())
+            if s and re.search(rf"(?<![a-z0-9]){re.escape(str(s).lower())}(?![a-z0-9])", doc_lower):
+                cand_skill_set.add(str(s).lower())
 
         must_haves = parsed_jd["must_have_skills"] or parsed_jd["skills_required"][:6]
         nice_to_haves = [s for s in parsed_jd["nice_to_have_skills"] if s not in must_haves]
@@ -391,12 +444,12 @@ class ProATSAuditEngine:
 
         # Dimension 3: Semantic & Role Alignment via JobMatcher (15% weight)
         posting = JobPosting(
-            url="manual://ats-check",
+            url=parsed_jd.get("url") or "manual://ats-check",
             company=parsed_jd["company_name"],
             title=parsed_jd["title"],
             location=parsed_jd["location"],
             job_id=parsed_jd["job_id"],
-            source_channel="Manual ATS Check",
+            source_channel=parsed_jd.get("source_channel") or "Manual ATS Check",
             min_experience_years=parsed_jd["min_exp"],
             max_experience_years=parsed_jd["max_exp"],
             must_have_skills=must_haves,
@@ -408,7 +461,6 @@ class ProATSAuditEngine:
         semantic_score = round(match_res.semantic_match_score, 1)
 
         # Dimension 4 & 5: STAR Impact & ATS Parseability (15% + 10% weight)
-        structure_audit = ProATSAuditEngine._audit_parseability_and_impact(clean_doc)
         impact_score = structure_audit["impact_score"]
         parseability_score = structure_audit["parseability_score"]
 
@@ -467,6 +519,7 @@ class ProATSAuditEngine:
             matched_keywords=sorted(list(set(m_matched + n_matched))),
             must_score=must_score,
             pref_score=pref_score,
+            lines_with_sec=lines_with_sec,
         )
         section_scores = ProATSAuditEngine._compute_section_scores(
             structure_audit=structure_audit,
@@ -483,6 +536,9 @@ class ProATSAuditEngine:
             "candidate_name": matcher.candidate_name,
             "candidate_title": matcher.candidate_title,
             "candidate_exp_years": cand_exp,
+            "is_cross_domain": match_res.is_cross_domain,
+            "job_domain": match_res.job_domain,
+            "experience_fit": match_res.experience_fit,
             "dimension_scores": {
                 "Must-Have Keywords (40%)": must_score,
                 "Preferred Stack (20%)": pref_score,
@@ -537,10 +593,12 @@ class ProATSAuditEngine:
         matched_keywords: List[str],
         must_score: float,
         pref_score: float,
+        lines_with_sec: Optional[List[Tuple[str, str]]] = None,
     ) -> List[Dict[str, Any]]:
         """Produces line-level and section-level findings grouped into Missing Pieces, Unwanted, and Improvable."""
         findings: List[Dict[str, Any]] = []
-        lines_with_sec = ProATSAuditEngine._extract_lines_with_sections(candidate_markdown)
+        if lines_with_sec is None:
+            lines_with_sec = ProATSAuditEngine._extract_lines_with_sections(candidate_markdown)
         matched_low = {k.lower() for k in matched_keywords}
         target_title = parsed_jd.get("title", "Target Role")
         target_company = parsed_jd.get("company_name", "Target Company")

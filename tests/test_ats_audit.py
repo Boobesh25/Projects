@@ -218,3 +218,87 @@ def test_ats_rework_stream_endpoint():
         assert "report" in rework_data
         assert "findings" in rework_data["report"]
 
+
+def test_background_pro_analysis_start_and_status(monkeypatch):
+    import time
+    from core.company_crawler import CompanyService
+
+    class FakeJob:
+        id = 901
+        job_id = "JOB-BG-1"
+        company_name = "Nexus Cloud Corp"
+        company_group = "AI_Startup"
+        title = "Senior AI Platform Engineer"
+        location = "Bengaluru, India"
+        work_mode = "Hybrid"
+        min_exp = 3.0
+        max_exp = 6.0
+        must_have_skills = ["Python", "FastAPI", "Kubernetes"]
+        nice_to_have_skills = ["Terraform"]
+        skills_required = ["Python", "FastAPI", "Kubernetes", "Terraform"]
+        raw_description = SAMPLE_JD
+        source_channel = "Career Page"
+        url = "https://careers.nexuscloud.example/jobs/1"
+
+    async def fake_sync_daily_jobs(session, candidate_domain=None):
+        return [FakeJob()]
+
+    monkeypatch.setattr(CompanyService, "sync_daily_jobs", fake_sync_daily_jobs)
+
+    with TestClient(app) as client:
+        login_res = client.post("/api/auth/dev-login", json={"email": "boobesh2509@gmail.com"})
+        assert login_res.status_code == 200
+        headers = {"Authorization": f"Bearer {login_res.json()['token']}"}
+
+        # Ensure candidate profile exists in test DB
+        save_res = client.post(
+            "/api/profile/save",
+            json={
+                "profile_yaml": "candidate:\n  name: Arjun Mehta\n  professional_title: Senior GenAI Engineer\n  experience_years: 4.5\nverified_skills:\n  - python\n  - fastapi\n  - kubernetes\n",
+                "candidate_name": "Arjun Mehta",
+                "professional_title": "Senior GenAI Engineer",
+                "experience_years": 4.5,
+                "verified_skills": ["python", "fastapi", "kubernetes"],
+            },
+            headers=headers,
+        )
+        assert save_res.status_code in (200, 201)
+
+        start_res = client.post(
+            "/api/analyze/start",
+            json={"selected_group": "All", "selected_channel": "All"},
+            headers=headers,
+        )
+        assert start_res.status_code == 202
+        start_json = start_res.json()
+        assert start_json["status"] == "RUNNING"
+        assert start_json["task_id"]
+
+        collected_items = []
+        since_idx = 0
+        final_status = None
+        for _ in range(25):
+            st_res = client.get(f"/api/analyze/status?since_index={since_idx}", headers=headers)
+            assert st_res.status_code == 200
+            st_json = st_res.json()
+            if st_json.get("new_items"):
+                collected_items.extend(st_json["new_items"])
+            since_idx = st_json.get("next_index", since_idx)
+            final_status = st_json.get("status")
+            if final_status == "COMPLETED":
+                break
+            time.sleep(0.1)
+
+        assert final_status == "COMPLETED"
+        assert len(collected_items) >= 1
+        first_item = collected_items[0]
+        assert "pro_ats_report" in first_item
+        pro_rep = first_item["pro_ats_report"]
+        assert pro_rep["overall_score"] > 0
+        assert len(pro_rep["dimension_scores"]) == 5
+        assert len(pro_rep["knockout_checks"]) == 3
+        assert "section_scores" in pro_rep
+        assert "findings" in pro_rep
+        assert "ai_pro_review_markdown" in pro_rep
+
+

@@ -2058,6 +2058,159 @@ def render_login():
                         time.sleep(0.5)
                         st.rerun()
 
+def _rebuild_analysis_buckets(all_results: List[Dict[str, Any]], total_override: Optional[int] = None) -> Dict[str, Any]:
+    """Rebuilds sorted score-bracket buckets from incremental or completed Pro ATS results."""
+    exact_matches, action_needed, cross_domain, divergent, no_openings = [], [], [], [], []
+    for it in all_results:
+        cat = it.get("match_category", "")
+        if it.get("is_cross_domain") or cat == "Cross-Domain Opportunity":
+            cross_domain.append(it)
+        elif cat == "Exact Match" or float(it.get("ats_score") or it.get("match_score") or 0) >= 75.0:
+            exact_matches.append(it)
+        elif cat == "Action Needed" or float(it.get("ats_score") or it.get("match_score") or 0) >= 60.0:
+            action_needed.append(it)
+        else:
+            divergent.append(it)
+
+    for bucket in (exact_matches, action_needed, cross_domain, divergent):
+        bucket.sort(key=lambda x: float(x.get("ats_score") or x.get("match_score") or 0), reverse=True)
+
+    sorted_all = sorted(all_results, key=lambda x: float(x.get("ats_score") or x.get("match_score") or 0), reverse=True)
+    return {
+        "total_analyzed": total_override if total_override is not None else len(all_results),
+        "exact_matches_count": len(exact_matches),
+        "action_needed_count": len(action_needed),
+        "cross_domain_count": len(cross_domain),
+        "divergent_count": len(divergent),
+        "no_openings_count": len(no_openings),
+        "exact_matches": exact_matches,
+        "action_needed": action_needed,
+        "cross_domain": cross_domain,
+        "divergent": divergent,
+        "no_openings": no_openings,
+        "all_results": sorted_all,
+    }
+
+
+def _start_background_analysis_job(payload: Dict[str, Any], navigate_to_results: bool = True) -> bool:
+    """Dispatches non-blocking /api/analyze/start (falling back to /api/analyze if unavailable)."""
+    active_api = st.session_state.get("api_base_url", API_BASE).rstrip("/")
+    try:
+        r = requests.post(f"{active_api}/api/analyze/start", json=payload, headers=get_auth_headers(), timeout=15)
+        if r.status_code in (200, 202):
+            meta = r.json()
+            st.session_state["bg_analysis_running"] = True
+            st.session_state["bg_analysis_task_id"] = meta.get("task_id")
+            st.session_state["bg_analysis_since"] = 0
+            st.session_state["bg_analysis_stream_items"] = []
+            st.session_state["bg_analysis_stage"] = meta.get("stage", "Starting Pro ATS audit in background...")
+            st.session_state["bg_analysis_total"] = meta.get("total", 0)
+            st.session_state["bg_analysis_completed"] = 0
+            st.session_state["bg_analysis_pct"] = 0
+            st.session_state["bg_analysis_error"] = None
+            st.session_state.analysis_results = _rebuild_analysis_buckets([], total_override=0)
+            if navigate_to_results:
+                st.session_state.nav_selection = "Results & Recommendations"
+            return True
+        if r.status_code == 404:
+            # Fallback to synchronous endpoint only if older backend lacks /start
+            r_sync = requests.post(f"{active_api}/api/analyze", json=payload, headers=get_auth_headers(), timeout=90)
+            if r_sync.status_code == 200:
+                st.session_state.analysis_results = r_sync.json()
+                st.session_state["bg_analysis_running"] = False
+                if navigate_to_results:
+                    st.session_state.nav_selection = "Results & Recommendations"
+                return True
+        st.error(f"Analysis start error ({r.status_code}): {r.text}")
+        return False
+    except Exception as ex:
+        st.error(f"Could not start background analysis: {ex}")
+        return False
+
+
+def _poll_background_analysis_once() -> bool:
+    """Fetches newly evaluated Pro ATS items from /api/analyze/status incrementally."""
+    active_api = st.session_state.get("api_base_url", API_BASE).rstrip("/")
+    since_idx = int(st.session_state.get("bg_analysis_since", 0) or 0)
+    try:
+        r = requests.get(
+            f"{active_api}/api/analyze/status",
+            params={"since_index": since_idx},
+            headers=get_auth_headers(),
+            timeout=12,
+        )
+        if r.status_code != 200:
+            return False
+        st_data = r.json()
+        status_str = st_data.get("status", "IDLE")
+        st.session_state["bg_analysis_stage"] = st_data.get("stage", "")
+        st.session_state["bg_analysis_total"] = st_data.get("total", 0)
+        st.session_state["bg_analysis_completed"] = st_data.get("completed", 0)
+        st.session_state["bg_analysis_pct"] = st_data.get("progress_pct", 0)
+        st.session_state["bg_analysis_error"] = st_data.get("error")
+
+        new_items = st_data.get("new_items") or []
+        stream_acc = list(st.session_state.get("bg_analysis_stream_items") or [])
+        if new_items:
+            stream_acc.extend(new_items)
+            st.session_state["bg_analysis_stream_items"] = stream_acc
+        st.session_state["bg_analysis_since"] = st_data.get("next_index", len(stream_acc))
+
+        if stream_acc or status_str == "COMPLETED":
+            tot = st_data.get("total") or len(stream_acc)
+            st.session_state.analysis_results = _rebuild_analysis_buckets(stream_acc, total_override=tot if status_str == "COMPLETED" else len(stream_acc))
+
+        if status_str in ("COMPLETED", "FAILED", "CANCELLED", "IDLE"):
+            was_running = bool(st.session_state.get("bg_analysis_running"))
+            st.session_state["bg_analysis_running"] = False
+            return was_running
+        st.session_state["bg_analysis_running"] = True
+        return True
+    except Exception:
+        return False
+
+
+def _preload_manual_ats_from_job(item: Dict[str, Any]):
+    """Seeds Manual ATS Pro Analyzer state from any evaluated table row so user can rework immediately."""
+    if not item:
+        return
+    jid = item.get("job_id") or "manual"
+    st.session_state["manual_ats_role_in"] = item.get("title", "")
+    st.session_state["manual_ats_comp_in"] = item.get("company_name", "")
+    st.session_state["manual_ats_jd_text"] = item.get("raw_description") or item.get("raw_markdown") or ""
+    st.session_state.pop("manual_ats_role_widget", None)
+    st.session_state.pop("manual_ats_comp_widget", None)
+    st.session_state.pop("manual_ats_jd_widget", None)
+
+    pro_rep = item.get("pro_ats_report")
+    if pro_rep:
+        full_rep = dict(pro_rep)
+        full_rep["parsed_job_data"] = {
+            "job_id": jid,
+            "title": item.get("title", "Target Role"),
+            "company_name": item.get("company_name", "Target Company"),
+            "location": item.get("location", "Not Specified"),
+            "work_mode": item.get("work_mode", "Hybrid / Remote"),
+            "experience_asked": item.get("experience_asked", "N/A"),
+            "skills_required": item.get("skills_required", []),
+            "raw_description": item.get("raw_description") or item.get("raw_markdown") or "",
+            "match_score": pro_rep.get("overall_score", item.get("ats_score", 0)),
+        }
+        st.session_state["manual_ats_report"] = full_rep
+        st.session_state["manual_ats_baseline_score"] = full_rep["overall_score"]
+        st.session_state["manual_ats_score_history"] = [{
+            "step": 0,
+            "label": "Initial ATS Scan",
+            "score_before": full_rep["overall_score"],
+            "score": full_rep["overall_score"],
+            "delta": 0.0,
+            "changes": [f"Loaded from {item.get('company_name')} evaluation ({len(full_rep.get('findings', []))} findings)."],
+            "engine": full_rep.get("audit_engine", "Pro ATS Engine"),
+        }]
+        st.session_state["manual_ats_resolved_ids"] = []
+        st.session_state["manual_ats_skipped_ids"] = []
+
+
 # -----------------------------------------------------------------------------
 # Main Application Console (High-Density JobRadar Console)
 # -----------------------------------------------------------------------------
@@ -2096,11 +2249,24 @@ def render_main_dashboard():
                 break
     if "job_id" in st.query_params:
         st.session_state.selected_tailor_job_id = st.query_params.get("job_id")
+    if "ats_job_id" in st.query_params:
+        target_ats_jid = str(st.query_params.get("ats_job_id") or "")
+        if st.session_state.get("_loaded_ats_qid") != target_ats_jid and target_ats_jid:
+            pool_items = (st.session_state.get("analysis_results") or {}).get("all_results", []) + (st.session_state.get("daily_jobs") or [])
+            for it in pool_items:
+                if str(it.get("job_id", "")) == target_ats_jid:
+                    _preload_manual_ats_from_job(it)
+                    st.session_state["_loaded_ats_qid"] = target_ats_jid
+                    st.session_state.nav_selection = "Manual ATS Pro Analyzer"
+                    break
 
     # Enforce strict user session isolation
     if st.session_state.get("active_user_uid") != current_uid:
         st.session_state.active_user_uid = current_uid
         st.session_state.analysis_results = None
+        st.session_state["bg_analysis_running"] = False
+        st.session_state["bg_analysis_since"] = 0
+        st.session_state["bg_analysis_stream_items"] = []
         st.session_state.onboard_yaml = None
         st.session_state.onboard_meta = None
         st.session_state.reupload_yaml = None
@@ -2246,6 +2412,28 @@ def render_main_dashboard():
     </div>
     """
     render_html(sub_header_html)
+
+    # Compact non-blocking background analysis indicator across non-Results tabs
+    if st.session_state.get("bg_analysis_running") and "Results & Recommendations" not in selected_menu:
+        _poll_background_analysis_once()
+        if st.session_state.get("bg_analysis_running"):
+            bg_c1, bg_c2 = st.columns([4.2, 1.0])
+            with bg_c1:
+                comp_n = st.session_state.get("bg_analysis_completed", 0)
+                tot_n = st.session_state.get("bg_analysis_total", 0)
+                pct_n = st.session_state.get("bg_analysis_pct", 0)
+                stage_n = html.escape(str(st.session_state.get("bg_analysis_stage", "Running Pro ATS audit in background...")))
+                render_html(f"""
+                <div style="background:#141B29;border:1px solid #2D3E5E;border-left:4px solid #3B82F6;border-radius:6px;padding:8px 14px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                    <div style="font-size:12px;color:#E8EAED;">
+                        <b style="color:#8AB4F8;">Background Pro ATS Audit Active</b> ({comp_n}/{tot_n} evaluated · {pct_n}%): {stage_n}
+                    </div>
+                </div>
+                """)
+            with bg_c2:
+                if st.button("View Live Results", use_container_width=True, key="bg_jump_results"):
+                    st.session_state.nav_selection = "Results & Recommendations"
+                    st.rerun()
 
     # -------------------------------------------------------------------------
     # MANDATORY ONBOARDING: Strict Document Upload Gate
@@ -2531,22 +2719,13 @@ def render_main_dashboard():
             od_eval_btn = st.button("Evaluate On-Demand", type="primary", use_container_width=True)
 
         if od_eval_btn and od_input_comp and od_input_comp.strip():
-            with st.spinner(f"Evaluating '{od_input_comp.strip()}' across Career Portal, LinkedIn & Naukri..."):
-                try:
-                    payload = {
-                        "selected_companies": [od_input_comp.strip()],
-                        "selected_group": "All",
-                        "selected_channel": "All"
-                    }
-                    r_od = requests.post(f"{API_BASE}/api/analyze", json=payload, headers=get_auth_headers(), timeout=35)
-                    if r_od.status_code == 200:
-                        st.session_state.analysis_results = r_od.json()
-                        st.session_state.nav_selection = "Results & Recommendations"
-                        st.rerun()
-                    else:
-                        st.error(f"Analysis error: {r_od.text}")
-                except Exception as e:
-                    st.error(f"API Error: {e}")
+            payload = {
+                "selected_companies": [od_input_comp.strip()],
+                "selected_group": "All",
+                "selected_channel": "All"
+            }
+            if _start_background_analysis_job(payload, navigate_to_results=True):
+                st.rerun()
 
         # Compact Filter Bar with Sector & Channel
         f_col1, f_col2, f_col3 = st.columns([1, 1, 2])
@@ -2605,24 +2784,15 @@ def render_main_dashboard():
         """
         render_html(scope_pill_html)
 
-        # Trigger Analysis
+        # Trigger Non-Blocking Background Pro ATS Analysis
         if start_btn:
-            with st.spinner(f"Evaluating {eval_count} companies and candidate profile with configured LLM reasoning... This cross-evaluates active requisitions in PostgreSQL and may take a moment."):
-                try:
-                    payload = {
-                        "selected_companies": selected_comps if selected_comps else None,
-                        "selected_group": selected_grp,
-                        "selected_channel": selected_chan if selected_chan != "All Channels" else "All"
-                    }
-                    r = requests.post(f"{API_BASE}/api/analyze", json=payload, headers=get_auth_headers(), timeout=90)
-                    if r.status_code == 200:
-                        st.session_state.analysis_results = r.json()
-                        st.session_state.nav_selection = "Results & Recommendations"
-                        st.rerun()
-                    else:
-                        st.error(f"Analysis error: {r.text}")
-                except Exception as e:
-                    st.error(f"API Error: {e}")
+            payload = {
+                "selected_companies": selected_comps if selected_comps else None,
+                "selected_group": selected_grp,
+                "selected_channel": selected_chan if selected_chan != "All Channels" else "All"
+            }
+            if _start_background_analysis_job(payload, navigate_to_results=True):
+                st.rerun()
 
         # Smart fuzzy and alias search
         def match_company_query(query: str, target: str) -> bool:
@@ -2833,66 +3003,77 @@ def render_main_dashboard():
         render_html(full_preview_table)
 
     # -------------------------------------------------------------------------
-    # TAB 2: RESULTS & RECOMMENDATIONS (Dense Data Tables)
+    # TAB 2: RESULTS & RECOMMENDATIONS (Non-Blocking Live Streaming Tables)
     # -------------------------------------------------------------------------
     elif "Results & Recommendations" in selected_menu:
-        # Automatic analysis loading if not already in session state
-        if not st.session_state.analysis_results:
-            with st.spinner("Analyzing candidate profile against tracked opportunities in PostgreSQL with configured LLM reasoning... This cross-evaluates active requisitions and may take a moment."):
-                try:
-                    payload = {"selected_group": "All"}
-                    r = requests.post(f"{API_BASE}/api/analyze", json=payload, headers=get_auth_headers(), timeout=45)
-                    if r.status_code == 200:
-                        st.session_state.analysis_results = r.json()
-                        st.rerun()
-                    else:
-                        st.error(f"Analysis engine response: {r.text}")
-                except Exception as e:
-                    st.error(f"API Error: {e}")
+        # Check live background state or auto-start non-blocking analysis if empty
+        if not st.session_state.analysis_results and not st.session_state.get("bg_analysis_running"):
+            _poll_background_analysis_once()
+            if not st.session_state.analysis_results and not st.session_state.get("bg_analysis_running"):
+                _start_background_analysis_job({"selected_group": "All"}, navigate_to_results=False)
 
-        res = st.session_state.analysis_results
-        if not res:
-            empty_panel = """
-            <div style="background: #202534; border: 1px solid #2D3345; border-radius: 4px; padding: 24px; text-align: center;">
-                <div style="font-size: 14px; font-weight: 500; color: #E8EAED;">No Active Analysis Job Found</div>
-                <div style="font-size: 12px; color: #9AA0A6; margin-top: 4px; margin-bottom: 16px;">
-                    Select target companies in 'Analyse Companies' and run the analysis to view match scores and gaps.
+        live_interval = 2.5 if st.session_state.get("bg_analysis_running") else None
+
+        @st.fragment(run_every=live_interval)
+        def _render_live_results_section():
+            if st.session_state.get("bg_analysis_running"):
+                finished_now = _poll_background_analysis_once()
+                if not st.session_state.get("bg_analysis_running") and finished_now:
+                    st.rerun()
+
+            res = st.session_state.analysis_results
+            is_running = bool(st.session_state.get("bg_analysis_running"))
+
+            if is_running:
+                comp_n = st.session_state.get("bg_analysis_completed", 0)
+                tot_n = st.session_state.get("bg_analysis_total", 0)
+                pct_n = st.session_state.get("bg_analysis_pct", 0)
+                stage_n = html.escape(str(st.session_state.get("bg_analysis_stage", "Running Pro ATS evaluation in background...")))
+                render_html(f"""
+                <div style="background:#141B29;border:1px solid #2D3E5E;border-left:4px solid #3B82F6;border-radius:6px;padding:12px 16px;margin-bottom:14px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+                        <div style="font-size:13px;font-weight:600;color:#8AB4F8;">
+                            Live Background Pro ATS Evaluation Running — Reviewing Results as They Complete
+                        </div>
+                        <div style="font-size:12px;color:#81C995;font-weight:600;">{comp_n} / {tot_n} Evaluated ({pct_n}%)</div>
+                    </div>
+                    <div style="width:100%;height:6px;background:#1F293D;border-radius:4px;overflow:hidden;margin-bottom:6px;">
+                        <div style="width:{max(4, pct_n)}%;height:100%;background:#3B82F6;border-radius:4px;"></div>
+                    </div>
+                    <div style="font-size:11.5px;color:#9AA0A6;">{stage_n} · You can inspect completed cards below or switch to any other section freely.</div>
                 </div>
-            </div>
-            """
-            render_html(empty_panel)
-            if st.button("Start Analysis for All Companies", type="primary"):
-                with st.spinner("Analyzing active opportunities and candidate profile with configured LLM reasoning... This evaluates requisitions in PostgreSQL and may take a moment."):
-                    try:
-                        r = requests.post(f"{API_BASE}/api/analyze", json={"selected_group": "All"}, headers=get_auth_headers(), timeout=45)
-                        if r.status_code == 200:
-                            st.session_state.analysis_results = r.json()
-                            st.rerun()
-                    except Exception as e:
-                        st.error(f"Error: {e}")
-        else:
+                """)
+            elif st.session_state.get("bg_analysis_error"):
+                st.error(f"Background analysis error: {st.session_state.get('bg_analysis_error')}")
+
+            if not res:
+                empty_panel = """
+                <div style="background: #202534; border: 1px solid #2D3345; border-radius: 4px; padding: 24px; text-align: center;">
+                    <div style="font-size: 14px; font-weight: 500; color: #E8EAED;">No Active Analysis Job Found</div>
+                    <div style="font-size: 12px; color: #9AA0A6; margin-top: 4px; margin-bottom: 16px;">
+                        Select target companies in 'Analyse Companies' and run the analysis to view Pro ATS scores, granular gaps, and recommendations.
+                    </div>
+                </div>
+                """
+                render_html(empty_panel)
+                if st.button("Start Analysis for All Companies", type="primary"):
+                    if _start_background_analysis_job({"selected_group": "All"}, navigate_to_results=False):
+                        st.rerun()
+                return
+
             # Action Toolbar with Re-evaluate Profile Action
             hdr_c1, hdr_c2 = st.columns([4, 1.2])
             with hdr_c1:
                 st.markdown("""
-                <div style="font-size: 13.5px; font-weight: 600; color: #E8EAED;">Evaluated Tech Requisitions against Verified Profile</div>
+                <div style="font-size: 13.5px; font-weight: 600; color: #E8EAED;">Evaluated Tech Requisitions against Verified Profile (Pro ATS Engine)</div>
                 <div style="font-size: 11.5px; color: #9AA0A6; margin-top: 1px;">
-                    Multi-channel candidate matching across Career Pages, LinkedIn, and Naukri.
+                    Multi-channel candidate matching with 6-dimension Pro ATS Audit & Knockout Gates. Click the info icon (i) on any row for full Pro ATS breakdown.
                 </div>
                 """, unsafe_allow_html=True)
             with hdr_c2:
                 if st.button("Re-evaluate Profile", use_container_width=True, type="primary"):
-                    with st.spinner("Re-evaluating active requisitions across Career Pages, LinkedIn & Naukri in PostgreSQL database... This cross-evaluates opportunities and may take a moment."):
-                        try:
-                            payload = {"selected_group": "All"}
-                            r = requests.post(f"{API_BASE}/api/analyze", json=payload, headers=get_auth_headers(), timeout=45)
-                            if r.status_code == 200:
-                                st.session_state.analysis_results = r.json()
-                                st.rerun()
-                            else:
-                                st.error(f"Analysis error: {r.text}")
-                        except Exception as e:
-                            st.error(f"API Error: {e}")
+                    if _start_background_analysis_job({"selected_group": "All"}, navigate_to_results=False):
+                        st.rerun()
 
             # Metric Bar
             m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -3152,6 +3333,8 @@ def render_main_dashboard():
                     subtitle="These companies were checked during this run, but currently have 0 active GenAI / Python requisitions. Monitored on daily cron.",
                     items=no_op_items
                 )
+
+        _render_live_results_section()
 
     # -------------------------------------------------------------------------
     # TAB: DEEP ANALYSIS & TAILORING WORKBENCH
@@ -4992,6 +5175,91 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
         </tr>
         """)
 
+        pro_rep = item.get("pro_ats_report") or {}
+        pro_dims = pro_rep.get("dimension_scores") or {
+            "Must-Have Keywords (40%)": must_score,
+            "Semantic Role Fit (15%)": context_score,
+            "STAR Impact & Metrics (15%)": quant_score,
+            "ATS Parseability (10%)": recency_score,
+        }
+        pro_sec_scores = pro_rep.get("section_scores") or {}
+        pro_ko_checks = pro_rep.get("knockout_checks") or []
+        pro_findings = pro_rep.get("findings") or []
+        pro_verdict_label = html.escape(str(pro_rep.get("verdict") or ats_verdict))
+        pro_framing = pro_rep.get("framing_opportunities") or item.get("framing_opportunities") or []
+
+        dim_bars_html = "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:10px;'>"
+        for d_lbl, d_v in pro_dims.items():
+            d_c = "#81C995" if float(d_v) >= 75 else ("#FDD663" if float(d_v) >= 55 else "#F28B82")
+            d_w = min(100, max(4, int(round(float(d_v)))))
+            dim_bars_html += (
+                f"<div style='background:rgba(255,255,255,0.03);border:1px solid #28354E;border-radius:4px;padding:6px 8px;'>"
+                f"<div style='display:flex;justify-content:space-between;font-size:10.5px;margin-bottom:4px;'>"
+                f"<span style='color:#9AA0A6;'>{html.escape(str(d_lbl))}</span><b style='color:{d_c};'>{d_v}%</b></div>"
+                f"<div style='width:100%;height:4px;background:#1F293D;border-radius:3px;overflow:hidden;'>"
+                f"<div style='width:{d_w}%;height:100%;background:{d_c};'></div></div></div>"
+            )
+        dim_bars_html += "</div>"
+
+        sec_strip_html = ""
+        if pro_sec_scores:
+            sec_strip_html = "<div style='display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;'>"
+            for sn, sv in pro_sec_scores.items():
+                sc = "#81C995" if float(sv) >= 75 else ("#FDD663" if float(sv) >= 55 else "#F28B82")
+                sec_strip_html += (
+                    f"<div style='background:#131A29;border:1px solid #253047;border-radius:4px;padding:4px 8px;flex:1;min-width:110px;'>"
+                    f"<div style='font-size:9.5px;color:#9AA0A6;'>{html.escape(str(sn))}</div>"
+                    f"<div style='font-size:12.5px;font-weight:700;color:{sc};'>{sv}%</div></div>"
+                )
+            sec_strip_html += "</div>"
+
+        ko_cards_html = ""
+        if pro_ko_checks:
+            ko_cards_html = "<div style='display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;'>"
+            for kg in pro_ko_checks:
+                kc = "#81C995" if kg.get("status") == "PASS" else ("#FDD663" if kg.get("status") == "WARN" else "#F28B82")
+                ko_cards_html += (
+                    f"<div style='background:#131A29;border:1px solid #253047;border-left:3px solid {kc};border-radius:4px;padding:5px 8px;flex:1;min-width:170px;'>"
+                    f"<div style='font-size:10px;font-weight:700;color:{kc};'>{html.escape(str(kg.get('gate', '')))} · {html.escape(str(kg.get('status', '')))}</div>"
+                    f"<div style='font-size:10.5px;color:#BDC1C6;'>{html.escape(str(kg.get('detail', '')))}</div></div>"
+                )
+            ko_cards_html += "</div>"
+
+        def _fmt_cat_findings(cat_key: str, cat_title: str, badge_col: str) -> str:
+            cat_items = [f for f in pro_findings if f.get("category") == cat_key][:4]
+            if not cat_items:
+                return ""
+            rows_h = ""
+            for fi in cat_items:
+                ex_txt = html.escape(str(fi.get("excerpt") or "")[:120])
+                excerpt_block = f"<div style='font-family:monospace;font-size:10px;color:#93C5FD;margin-top:2px;'>{ex_txt}</div>" if ex_txt else ""
+                rows_h += (
+                    f"<div style='padding:4px 0;border-bottom:1px dashed #243047;font-size:11px;line-height:1.4;'>"
+                    f"<b style='color:{badge_col};'>[{html.escape(str(fi.get('severity', 'High')))}]</b> "
+                    f"<b style='color:#E8EAED;'>{html.escape(str(fi.get('title', '')))}</b> "
+                    f"<span style='color:#9AA0A6;'>({html.escape(str(fi.get('section', '')))})</span>"
+                    f"{excerpt_block}"
+                    f"<div style='color:#81C995;font-size:10.5px;'>Fix: {html.escape(str(fi.get('recommendation', '')))}</div>"
+                    f"</div>"
+                )
+            return (
+                f"<div style='background:#121826;border:1px solid #243047;border-radius:5px;padding:7px 10px;margin-top:6px;'>"
+                f"<div style='font-size:10.5px;font-weight:700;color:{badge_col};text-transform:uppercase;margin-bottom:3px;'>{cat_title} ({len([f for f in pro_findings if f.get('category') == cat_key])})</div>"
+                f"{rows_h}</div>"
+            )
+
+        findings_html = (
+            _fmt_cat_findings("missing_piece", "Missing Pieces", "#F28B82")
+            + _fmt_cat_findings("unwanted", "Unwanted / Fluff", "#FDD663")
+            + _fmt_cat_findings("improvable", "Parts That Can Be Improved", "#8AB4F8")
+        )
+        framing_html = ""
+        if pro_framing:
+            framing_html = "<div style='margin-top:6px;font-size:11px;color:#8AB4F8;'><b>Semantic Framing Wins:</b> " + ", ".join(
+                f"{html.escape(str(fr.get('candidate_skill')))} -> <b>{html.escape(str(fr.get('jd_skill')))}</b>" for fr in pro_framing[:5]
+            ) + "</div>"
+        q_ats_jid = urllib.parse.quote(str(job_id))
+
         modals_html.append(f"""
         <div id="modal_{clean_jid}" class="jd-modal-overlay">
             <a href="#close" class="jd-modal-backdrop"></a>
@@ -5004,7 +5272,7 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
                                 <span class="status-pill-gray">{comp_group}</span>
                                 {source_pill}
                                 {verdict_pill}
-                                <span style="font-size: 12px; font-weight: 600; color: {score_color}; background: rgba(255,255,255,0.06); padding: 2px 8px; border-radius: 12px; border: 1px solid {score_color};">{score_val}% ATS Score</span>
+                                <span style="font-size: 12px; font-weight: 600; color: {score_color}; background: rgba(255,255,255,0.06); padding: 2px 8px; border-radius: 12px; border: 1px solid {score_color};">{score_val}% Pro ATS Score</span>
                             </div>
                             <h2 style="margin: 8px 0 0 0; font-size: 20px; font-weight: 600; color: #8AB4F8;">{role_title}</h2>
                         </div>
@@ -5017,44 +5285,28 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
                     <div class="jd-meta-item"><span class="jd-meta-label">Work Mode</span><span class="jd-meta-value">{work_mode}</span></div>
                     <div class="jd-meta-item"><span class="jd-meta-label">Experience Bracket</span><span class="jd-meta-value">{exp_asked}</span></div>
                     <div class="jd-meta-item"><span class="jd-meta-label">Requisition ID</span><span class="jd-meta-value">#{job_id}</span></div>
-                    <div class="jd-meta-item"><span class="jd-meta-label">ATS Shortlist Tier</span><span class="jd-meta-value">{ats_verdict} ({score_val}%)</span></div>
+                    <div class="jd-meta-item"><span class="jd-meta-label">Pro ATS Verdict</span><span class="jd-meta-value">{pro_verdict_label} ({score_val}%)</span></div>
                     <div class="jd-meta-item"><span class="jd-meta-label">Domain</span><span class="jd-meta-value">{item.get('job_domain', 'Engineering')}</span></div>
                 </div>
 
-                <!-- Enterprise ATS Shortlisting & Tracking Panel -->
+                <!-- Enterprise Pro ATS Full Scorecard & Granular Findings Card -->
                 <div style="background: #182030; border: 1px solid #283D5E; border-radius: 6px; padding: 14px; margin-bottom: 14px;">
                     <div style="display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #25334E; padding-bottom: 8px; margin-bottom: 10px;">
                         <div>
-                            <span style="font-size: 12.5px; font-weight: 700; color: #FFFFFF;">ATS Shortlist Tracking & Screening Audit</span>
+                            <span style="font-size: 12.5px; font-weight: 700; color: #FFFFFF;">Manual-Grade Pro ATS Evaluation Card</span>
                             <span style="font-size: 11px; color: {'#81C995' if knockout_passed else '#F28B82'}; margin-left: 8px;">
                                 Knockout Gate: <b>{'PASSED' if knockout_passed else 'DISQUALIFIED'}</b>
                             </span>
                         </div>
-                        <span style="font-size: 11px; color: #9AA0A6;">Workday / Taleo ATS Parser Model</span>
+                        <span style="font-size: 11px; color: #9AA0A6;">6-Dimension Workday / Greenhouse Audit</span>
                     </div>
 
-                    <!-- 4-Quadrant ATS Scorecard -->
-                    <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px;">
-                        <div style="background: rgba(255,255,255,0.03); border: 1px solid #28354E; border-radius: 4px; padding: 6px; text-align: center;">
-                            <div style="font-size: 15px; font-weight: 700; color: {score_color};">{must_score}%</div>
-                            <div style="font-size: 10px; color: #9AA0A6;">Must-Have Skills</div>
-                        </div>
-                        <div style="background: rgba(255,255,255,0.03); border: 1px solid #28354E; border-radius: 4px; padding: 6px; text-align: center;">
-                            <div style="font-size: 15px; font-weight: 700; color: #8AB4F8;">{context_score}%</div>
-                            <div style="font-size: 10px; color: #9AA0A6;">Experience Proof</div>
-                        </div>
-                        <div style="background: rgba(255,255,255,0.03); border: 1px solid #28354E; border-radius: 4px; padding: 6px; text-align: center;">
-                            <div style="font-size: 15px; font-weight: 700; color: #81C995;">{recency_score}%</div>
-                            <div style="font-size: 10px; color: #9AA0A6;">Recency & Depth</div>
-                        </div>
-                        <div style="background: rgba(255,255,255,0.03); border: 1px solid #28354E; border-radius: 4px; padding: 6px; text-align: center;">
-                            <div style="font-size: 15px; font-weight: 700; color: #FDD663;">{quant_score}%</div>
-                            <div style="font-size: 10px; color: #9AA0A6;">STAR Metric Density</div>
-                        </div>
-                    </div>
+                    {dim_bars_html}
+                    {ko_cards_html}
+                    {sec_strip_html}
 
                     <!-- Must-Have vs Nice-to-Have Skills Breakdown -->
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 10px;">
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 8px;">
                         <div>
                             <b style="color: #81C995; font-size: 11px; text-transform: uppercase;">Must-Have (Mandatory) Skills:</b>
                             <div style="margin-top: 4px;">{must_matched_chips}</div>
@@ -5067,17 +5319,21 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
                         </div>
                     </div>
 
+                    {framing_html}
+                    {findings_html}
+
                     <!-- ATS Action Plan -->
-                    <div style="background: rgba(255,255,255,0.02); border: 1px solid #28354E; border-radius: 4px; padding: 8px 10px;">
+                    <div style="background: rgba(255,255,255,0.02); border: 1px solid #28354E; border-radius: 4px; padding: 8px 10px; margin-top: 8px;">
                         <b style="color: #FDD663; font-size: 11px; text-transform: uppercase;">ATS Action Plan to Guarantee Shortlist:</b>
                         <ul style="margin: 4px 0 0 16px; padding: 0; color: #E8EAED; font-size: 11.5px; line-height: 1.5;">
-                            {''.join([f'<li>{plan}</li>' for plan in action_plan[:4]])}
+                            {''.join([f'<li>{html.escape(str(plan))}</li>' for plan in action_plan[:4]])}
                         </ul>
                     </div>
                 </div>
 
                 <div style="display: flex; gap: 10px; flex-wrap: wrap;">
                     <a href="{career_url}" target="_blank" class="btn-direct-apply" style="padding: 6px 14px; font-size: 12px;">Apply on Official Portal ↗</a>
+                    <a href="?nav=Manual+ATS+Pro+Analyzer&ats_job_id={q_ats_jid}" target="_self" class="btn-deep-tailor" style="padding: 6px 14px; font-size: 12px; background: #1E3A5F !important; border-color: #3B82F6 !important;">Open in Manual ATS Pro Studio ↗</a>
                     <a href="?nav=Deep+Analysis+%26+Tailoring&job_id={job_id}" target="_self" class="btn-deep-tailor" style="padding: 6px 14px; font-size: 12px;">Deep Analyse & Tailor Profile ↗</a>
                     <a href="{google_jobs_hub}" target="_blank" style="background: #202534; color: #81C995; border: 1px solid rgba(52, 168, 83, 0.3); border-radius: 4px; padding: 6px 14px; font-size: 12px; text-decoration: none;">All Company Positions ↗</a>
                     <a href="#close" style="background: rgba(255,255,255,0.06); color: #9AA0A6; border: 1px solid #374151; border-radius: 4px; padding: 6px 14px; font-size: 12px; text-decoration: none; margin-left: auto;">Close Window</a>
