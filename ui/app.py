@@ -1461,12 +1461,12 @@ render_html(CONSOLE_THEME_CSS)
 # -----------------------------------------------------------------------------
 # Session State Initialization
 # -----------------------------------------------------------------------------
-DEFAULT_USER_EMAIL = os.getenv("DEFAULT_USER_EMAIL")
+DEFAULT_USER_EMAIL = os.getenv("DEFAULT_USER_EMAIL", "")
 if not DEFAULT_USER_EMAIL:
     try:
-        DEFAULT_USER_EMAIL = st.secrets.get("DEFAULT_USER_EMAIL", "boobesh2509@gmail.com")
+        DEFAULT_USER_EMAIL = st.secrets.get("DEFAULT_USER_EMAIL", "")
     except Exception:
-        DEFAULT_USER_EMAIL = "boobesh2509@gmail.com"
+        DEFAULT_USER_EMAIL = ""
 
 if "token" not in st.session_state:
     st.session_state.token = None
@@ -1957,12 +1957,12 @@ def render_login():
         render_html(login_header)
 
         with st.container(border=True):
-            st.markdown("<div style='font-weight: 500; font-size: 14px; margin-bottom: 4px;'>Administrator & User Sign In</div>", unsafe_allow_html=True)
-            st.markdown("<div style='font-size: 12px; color: #9AA0A6; margin-bottom: 14px;'>Enter your administrator credentials / authorized account details to access the console.</div>", unsafe_allow_html=True)
+            st.markdown("<div style='font-weight: 500; font-size: 14px; margin-bottom: 4px;'>Account Sign In</div>", unsafe_allow_html=True)
+            st.markdown("<div style='font-size: 12px; color: #9AA0A6; margin-bottom: 14px;'>Enter your authorized account email and details to access the console.</div>", unsafe_allow_html=True)
             
             with st.form("signin_form"):
-                email = st.text_input("Account Email", value="", placeholder="e.g. boobesh2509@gmail.com")
-                admin_name = st.text_input("Admin / Full Name (Optional)", value="", placeholder="e.g. Boobesh S")
+                email = st.text_input("Account Email", value="", placeholder="name@example.com")
+                admin_name = st.text_input("Full Name (Optional)", value="", placeholder="Enter your full name")
                 submitted = st.form_submit_button("Sign In to Console", use_container_width=True, type="primary")
                 if submitted:
                     clean_email = (email or "").strip().lower()
@@ -4436,7 +4436,7 @@ def render_job_sync_engine_tab(user_email: str):
     and ingestion rule matrix.
     """
     if (user_email or "").strip().lower() != "boobesh2509@gmail.com":
-        st.error("Access Restricted: This administration module is exclusively available to boobesh2509@gmail.com.")
+        st.error("Access Restricted: This administration module is restricted to authorized system administrators.")
         return
 
     st.markdown("""

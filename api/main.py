@@ -84,8 +84,8 @@ class GoogleAuthRequest(BaseModel):
     id_token: str
 
 class DevLoginRequest(BaseModel):
-    email: str = "boobesh2509@gmail.com"
-    name: Optional[str] = "Boobesh S"
+    email: str
+    name: Optional[str] = None
 
 class AddUserRequest(BaseModel):
     email: str
