@@ -99,3 +99,122 @@ def test_manual_ats_endpoints_parse_and_stream():
         assert final_rep["overall_score"] >= 70.0
         assert "ai_pro_review_markdown" in final_rep
         assert final_rep["parsed_job_data"]["job_id"].startswith("MAN-")
+
+
+NOISY_DRAFT_MD = """# Arjun Mehta
+arjun@example.com | +91 9876543210 | linkedin.com/in/arjunmehta
+
+## Professional Summary
+Backend engineer focusing on APIs and cloud apps.
+
+## Core Technical Skills
+- Python, FastAPI, Docker, PostgreSQL
+
+## Professional Experience
+### Software Engineer — CloudScale Labs (2021 - Present)
+- Responsible for building backend Python APIs for enterprise users.
+- I worked on optimizing PostgreSQL queries for internal reporting.
+- Helped team members with general code reviews.
+- Daily tasks.
+
+## Education
+- B.Tech Computer Science, NIT Surathkal (2020)
+"""
+
+
+def test_granular_findings_and_surgical_rework():
+    report = ProATSAuditEngine.evaluate_pro_ats(
+        candidate_markdown=NOISY_DRAFT_MD,
+        jd_text=SAMPLE_JD,
+        role_title="Senior AI Platform Engineer",
+        company_name="Nexus Cloud Corp",
+    )
+    findings = report.get("findings") or []
+    categories = {f["category"] for f in findings}
+    assert "missing_piece" in categories
+    assert "unwanted" in categories
+    assert "improvable" in categories
+    assert "section_scores" in report
+    assert report["parseability_report"]["filler_hits"] >= 1
+    assert report["parseability_report"]["pronoun_hits"] >= 1
+
+    # Gather realistic user feedback for a mix of categories
+    feedback_items = []
+    for f in findings:
+        fid = f["id"]
+        if f["category"] == "unwanted":
+            if "vague" in fid:
+                feedback_items.append({**f, "user_feedback": "remove", "action": "remove"})
+            else:
+                feedback_items.append({**f, "user_feedback": "Remove filler phrase and focus on 99.9% SLA ownership", "action": "apply"})
+        elif f["category"] == "missing_piece" and "kubernetes" in f["title"].lower():
+            feedback_items.append({**f, "user_feedback": "Deployed 8 FastAPI microservices on AWS EKS Kubernetes cutting deploy time 40%", "action": "apply"})
+        elif f["category"] == "improvable" and ("metric" in fid or "verb" in fid):
+            feedback_items.append({**f, "user_feedback": "cut p95 query latency by 42% across 500K daily requests", "action": "apply"})
+
+    assert len(feedback_items) >= 3
+    reworked = ProATSAuditEngine.rework_document_for_feedback(
+        candidate_markdown=NOISY_DRAFT_MD,
+        jd_text=SAMPLE_JD,
+        feedback_items=feedback_items,
+        role_title="Senior AI Platform Engineer",
+        company_name="Nexus Cloud Corp",
+    )
+    updated_md = reworked["updated_markdown"]
+    assert "Daily tasks." not in updated_md
+    assert "Responsible for " not in updated_md
+    assert "Kubernetes" in updated_md
+    assert reworked["score_after"] > reworked["score_before"]
+    assert reworked["score_delta"] > 0
+    assert len(reworked["changes_made"]) >= 2
+
+
+def test_ats_rework_stream_endpoint():
+    with TestClient(app) as client:
+        login_res = client.post("/api/auth/dev-login", json={"email": "boobesh2509@gmail.com"})
+        assert login_res.status_code == 200
+        headers = {"Authorization": f"Bearer {login_res.json()['token']}"}
+
+        eval_report = ProATSAuditEngine.evaluate_pro_ats(
+            candidate_markdown=NOISY_DRAFT_MD,
+            jd_text=SAMPLE_JD,
+            role_title="Senior AI Platform Engineer",
+            company_name="Nexus Cloud Corp",
+        )
+        unwanted = [f for f in eval_report["findings"] if f["category"] == "unwanted"]
+        assert unwanted
+        fb_payload = [
+            {
+                "id": unwanted[0]["id"],
+                "category": unwanted[0]["category"],
+                "section": unwanted[0]["section"],
+                "title": unwanted[0]["title"],
+                "excerpt": unwanted[0]["excerpt"],
+                "question_for_user": unwanted[0]["question_for_user"],
+                "user_feedback": "cut API latency by 35% serving 10K RPM",
+                "action": "apply",
+            }
+        ]
+
+        res = client.post(
+            "/api/ats/rework-stream",
+            json={
+                "candidate_markdown": NOISY_DRAFT_MD,
+                "jd_text": SAMPLE_JD,
+                "role_title": "Senior AI Platform Engineer",
+                "company_name": "Nexus Cloud Corp",
+                "feedback_items": fb_payload,
+            },
+            headers=headers,
+        )
+        assert res.status_code == 200
+        events = [json.loads(ln) for ln in res.text.splitlines() if ln.strip()]
+        status_ev = [e for e in events if e.get("type") == "status"]
+        result_ev = [e for e in events if e.get("type") == "result"]
+        assert len(status_ev) >= 2
+        assert len(result_ev) == 1
+        rework_data = result_ev[0]["rework"]
+        assert rework_data["score_after"] >= rework_data["score_before"]
+        assert "report" in rework_data
+        assert "findings" in rework_data["report"]
+

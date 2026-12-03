@@ -810,6 +810,66 @@ class ProATSEvalRequest(BaseModel):
     api_key: Optional[str] = None
 
 
+class ATSFeedbackItem(BaseModel):
+    id: str
+    category: str
+    section: Optional[str] = ""
+    title: Optional[str] = ""
+    excerpt: Optional[str] = ""
+    question_for_user: Optional[str] = ""
+    user_feedback: Optional[str] = ""
+    action: Optional[str] = "apply"
+
+
+class ATSReworkRequest(BaseModel):
+    candidate_markdown: str
+    jd_text: str
+    role_title: Optional[str] = ""
+    company_name: Optional[str] = ""
+    feedback_items: List[ATSFeedbackItem]
+    api_key: Optional[str] = None
+
+
+async def _resolve_pro_ats_context(
+    candidate_markdown: Optional[str],
+    jd_text: str,
+    api_key_override: Optional[str],
+    user_payload: Dict[str, Any],
+    session: AsyncSession
+) -> Dict[str, Any]:
+    """Shared context loader for Pro ATS evaluation and interactive rework routes."""
+    if not jd_text or len(jd_text.strip()) < 30:
+        raise HTTPException(status_code=400, detail="Please provide a complete Job Description (at least 30 characters).")
+
+    user_id = user_payload["sub"]
+    user = await session.scalar(select(User).where(User.id == user_id))
+    cand = await session.scalar(select(CandidateProfile).where(CandidateProfile.user_id == user_id))
+
+    doc_md = (candidate_markdown or "").strip()
+    if not doc_md and cand:
+        try:
+            from core.profile_optimizer import get_candidate_base_markdown
+        except ImportError:
+            from profile_optimizer import get_candidate_base_markdown
+        doc_md = get_candidate_base_markdown(user.email if user else "", cand.profile_yaml)
+
+    if not doc_md or len(doc_md) < 40:
+        raise HTTPException(status_code=400, detail="Please upload a candidate document or complete profile onboarding first.")
+
+    try:
+        from core.ats_audit_service import ProATSAuditEngine
+    except ImportError:
+        from ats_audit_service import ProATSAuditEngine
+
+    return {
+        "doc_md": doc_md,
+        "cand_yaml": cand.profile_yaml if cand else None,
+        "effective_key": api_key_override or (user.api_key if user else None),
+        "user_endpoint": user.llm_endpoint if user else None,
+        "engine": ProATSAuditEngine,
+    }
+
+
 @app.post("/api/ats/parse-document")
 async def ats_parse_document(
     file: UploadFile = File(...),
@@ -841,43 +901,78 @@ async def ats_pro_evaluate_stream(
     Streams live NDJSON audit steps and runs a full real-world Pro ATS + AI evaluation
     for any manual document + manual JD combination.
     """
-    if not req.jd_text or len(req.jd_text.strip()) < 30:
-        raise HTTPException(status_code=400, detail="Please provide a complete Job Description (at least 30 characters).")
-
-    user_id = user_payload["sub"]
-    user = await session.scalar(select(User).where(User.id == user_id))
-    cand = await session.scalar(select(CandidateProfile).where(CandidateProfile.user_id == user_id))
-
-    doc_md = (req.candidate_markdown or "").strip()
-    if not doc_md and cand:
-        try:
-            from core.profile_optimizer import get_candidate_base_markdown
-        except ImportError:
-            from profile_optimizer import get_candidate_base_markdown
-        doc_md = get_candidate_base_markdown(user.email if user else "", cand.profile_yaml)
-
-    if not doc_md or len(doc_md) < 40:
-        raise HTTPException(status_code=400, detail="Please upload a candidate document or complete profile onboarding first.")
-
-    effective_key = req.api_key or (user.api_key if user else None)
-    user_endpoint = user.llm_endpoint if user else None
-
-    try:
-        from core.ats_audit_service import ProATSAuditEngine
-    except ImportError:
-        from ats_audit_service import ProATSAuditEngine
-
+    ctx = await _resolve_pro_ats_context(
+        req.candidate_markdown, req.jd_text, req.api_key, user_payload, session
+    )
     return StreamingResponse(
-        ProATSAuditEngine.stream_pro_ats_evaluation(
-            candidate_markdown=doc_md,
+        ctx["engine"].stream_pro_ats_evaluation(
+            candidate_markdown=ctx["doc_md"],
             jd_text=req.jd_text,
             role_title=req.role_title or "",
             company_name=req.company_name or "",
-            candidate_profile_yaml=cand.profile_yaml if cand else None,
-            api_key=effective_key,
-            endpoint=user_endpoint
+            candidate_profile_yaml=ctx["cand_yaml"],
+            api_key=ctx["effective_key"],
+            endpoint=ctx["user_endpoint"]
         ),
         media_type="application/x-ndjson"
+    )
+
+
+@app.post("/api/ats/rework-stream")
+async def ats_rework_stream(
+    req: ATSReworkRequest,
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """
+    Streams live NDJSON rework progress, applies user feedback to targeted findings,
+    and returns updated markdown + recalculated ATS score & delta breakdown.
+    """
+    if not req.feedback_items:
+        raise HTTPException(status_code=400, detail="Select at least one ATS finding with feedback to apply.")
+
+    ctx = await _resolve_pro_ats_context(
+        req.candidate_markdown, req.jd_text, req.api_key, user_payload, session
+    )
+    items_payload = [item.model_dump() for item in req.feedback_items]
+    return StreamingResponse(
+        ctx["engine"].stream_rework_step(
+            candidate_markdown=ctx["doc_md"],
+            jd_text=req.jd_text,
+            feedback_items=items_payload,
+            role_title=req.role_title or "",
+            company_name=req.company_name or "",
+            candidate_profile_yaml=ctx["cand_yaml"],
+            api_key=ctx["effective_key"],
+            endpoint=ctx["user_endpoint"]
+        ),
+        media_type="application/x-ndjson"
+    )
+
+
+@app.post("/api/ats/rework")
+async def ats_rework_sync(
+    req: ATSReworkRequest,
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """Non-streaming endpoint for applying user feedback to ATS findings and returning updated score."""
+    if not req.feedback_items:
+        raise HTTPException(status_code=400, detail="Select at least one ATS finding with feedback to apply.")
+
+    ctx = await _resolve_pro_ats_context(
+        req.candidate_markdown, req.jd_text, req.api_key, user_payload, session
+    )
+    items_payload = [item.model_dump() for item in req.feedback_items]
+    return ctx["engine"].rework_document_for_feedback(
+        candidate_markdown=ctx["doc_md"],
+        jd_text=req.jd_text,
+        feedback_items=items_payload,
+        role_title=req.role_title or "",
+        company_name=req.company_name or "",
+        candidate_profile_yaml=ctx["cand_yaml"],
+        api_key=ctx["effective_key"],
+        endpoint=ctx["user_endpoint"]
     )
 
 @app.post("/api/tailor/drive-upload")

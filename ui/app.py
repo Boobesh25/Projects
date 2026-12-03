@@ -15,6 +15,7 @@ import sys
 import json
 import time
 import re
+import html
 from typing import Dict, Any, List, Optional
 
 # Ensure project root and core directories are on sys.path
@@ -3506,6 +3507,87 @@ def render_main_dashboard():
 # -----------------------------------------------------------------------------
 # Component: Manual Pro ATS Analyzer, Interactive Chat & Tailor Connector
 # -----------------------------------------------------------------------------
+def _run_manual_ats_rework_items(feedback_items: List[Dict[str, Any]], parsed_jd: Dict[str, Any], action_label: str = "Applying Feedback"):
+    """Streams /api/ats/rework-stream, updates document + recalculated score, and appends progression history."""
+    if not feedback_items:
+        st.info("No actionable feedback items selected.")
+        return
+    m_jid = parsed_jd.get("job_id", "manual")
+    with st.status(f"{action_label}...", expanded=True) as rw_stat:
+        try:
+            payload = {
+                "candidate_markdown": st.session_state.get("manual_ats_doc_md", ""),
+                "jd_text": st.session_state.get("manual_ats_jd_text", ""),
+                "role_title": parsed_jd.get("title", ""),
+                "company_name": parsed_jd.get("company_name", ""),
+                "feedback_items": feedback_items,
+                "api_key": st.session_state.get("user_gemini_key"),
+            }
+            r_rw = requests.post(
+                f"{API_BASE}/api/ats/rework-stream",
+                json=payload,
+                headers=get_auth_headers(),
+                stream=True,
+                timeout=90,
+            )
+            if r_rw.status_code != 200:
+                rw_stat.update(label=f"Rework failed ({r_rw.status_code})", state="error")
+                st.error(r_rw.text)
+                return
+
+            rework_res = None
+            for raw_line in r_rw.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                try:
+                    ev = json.loads(raw_line)
+                except Exception:
+                    continue
+                if ev.get("type") == "status":
+                    step_lbl = ev.get("step", "Reworking")
+                    detail_txt = ev.get("detail", "")
+                    rw_stat.update(label=f"{step_lbl}...", state="running")
+                    st.write(f"**{step_lbl}**: {detail_txt}")
+                elif ev.get("type") == "result":
+                    rework_res = ev.get("rework")
+
+            if rework_res:
+                updated_md = clean_markdown_links(rework_res.get("updated_markdown", ""))
+                st.session_state["manual_ats_doc_md"] = updated_md
+                st.session_state.pop("manual_ats_doc_editor", None)
+                st.session_state[f"active_doc_md_{m_jid}"] = updated_md
+                st.session_state["manual_ats_report"] = rework_res["report"]
+                st.session_state.pop("manual_ats_pdf_ready", None)
+
+                resolved = set(st.session_state.get("manual_ats_resolved_ids") or [])
+                for f_item in feedback_items:
+                    if (f_item.get("action") or "apply").lower() != "skip":
+                        resolved.add(f_item["id"])
+                st.session_state["manual_ats_resolved_ids"] = list(resolved)
+
+                history = list(st.session_state.get("manual_ats_score_history") or [])
+                history.append({
+                    "step": len(history),
+                    "label": action_label,
+                    "score_before": rework_res.get("score_before"),
+                    "score": rework_res.get("score_after"),
+                    "delta": rework_res.get("score_delta", 0.0),
+                    "changes": rework_res.get("changes_made") or ["Applied targeted rework"],
+                    "engine": rework_res.get("engine_used", "Surgical ATS Editor"),
+                })
+                st.session_state["manual_ats_score_history"] = history
+                delta_v = rework_res.get("score_delta", 0.0)
+                rw_stat.update(
+                    label=f"Updated Score: {rework_res.get('score_after')}% ({'+' if delta_v >= 0 else ''}{delta_v}%)",
+                    state="complete",
+                    expanded=False,
+                )
+                st.rerun()
+        except Exception as ex:
+            rw_stat.update(label="Rework error", state="error")
+            st.error(f"Error applying feedback: {ex}")
+
+
 def render_manual_ats_pro_tab(user_email: str, user_name: str):
     """
     Dedicated Real-World Enterprise ATS Check & Multi-Perspective AI Analyzer.
@@ -3712,6 +3794,20 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
 
                         if final_report:
                             st.session_state["manual_ats_report"] = final_report
+                            st.session_state["manual_ats_baseline_score"] = final_report["overall_score"]
+                            st.session_state["manual_ats_score_history"] = [{
+                                "step": 0,
+                                "label": "Initial ATS Scan",
+                                "score_before": final_report["overall_score"],
+                                "score": final_report["overall_score"],
+                                "delta": 0.0,
+                                "changes": [f"Baseline scan: {len(final_report.get('findings', []))} granular findings identified."],
+                                "engine": final_report.get("audit_engine", "Pro ATS Engine"),
+                            }]
+                            st.session_state["manual_ats_resolved_ids"] = []
+                            st.session_state["manual_ats_skipped_ids"] = []
+                            st.session_state.pop("manual_ats_pdf_ready", None)
+
                             parsed_job = dict(final_report["parsed_job_data"])
                             parsed_job["ats_report"] = {
                                 "overall_score": final_report["overall_score"],
@@ -3886,6 +3982,218 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
     ko_html += "</div>"
     render_html(ko_html)
 
+    # -------------------------------------------------------------------------
+    # STEP-BY-STEP ATS SCORE PROGRESSION & SECTION HEALTH
+    # -------------------------------------------------------------------------
+    baseline_score = st.session_state.get("manual_ats_baseline_score", score_val)
+    total_gain = round(score_val - baseline_score, 1)
+    gain_col = "#81C995" if total_gain > 0 else ("#9AA0A6" if total_gain == 0 else "#F28B82")
+    gain_sign = "+" if total_gain >= 0 else ""
+    history_steps = st.session_state.get("manual_ats_score_history") or [
+        {"step": 0, "label": "Initial ATS Scan", "score": baseline_score, "delta": 0.0, "changes": []}
+    ]
+
+    step_pills = ""
+    for hs in history_steps:
+        hs_delta = hs.get("delta", 0.0)
+        d_txt = "" if hs.get("step", 0) == 0 else f" ({'+' if hs_delta >= 0 else ''}{hs_delta}%)"
+        p_col = "#81C995" if hs_delta > 0 else ("#8AB4F8" if hs.get("step", 0) == 0 else "#FDD663")
+        step_pills += (
+            f"<span style='display:inline-flex;align-items:center;gap:4px;background:#1A2233;border:1px solid #2A364F;"
+            f"border-left:3px solid {p_col};border-radius:5px;padding:4px 9px;font-size:11px;color:#E8EAED;'>"
+            f"<b style='color:{p_col};'>Step {hs.get('step', 0)}</b>: {html.escape(str(hs.get('label', 'Edit')))} "
+            f"-> <b>{hs.get('score')}%</b><span style='color:{p_col};font-weight:600;'>{d_txt}</span></span>"
+        )
+
+    sec_scores = report.get("section_scores") or {}
+    sec_badges = ""
+    for s_name, s_val in sec_scores.items():
+        s_col = "#81C995" if s_val >= 75 else ("#FDD663" if s_val >= 55 else "#F28B82")
+        sec_badges += (
+            f"<div style='background:#182030;border:1px solid #253047;border-radius:5px;padding:6px 10px;min-width:140px;flex:1;'>"
+            f"<div style='font-size:10px;color:#9AA0A6;'>{html.escape(s_name)}</div>"
+            f"<div style='font-size:14px;font-weight:700;color:{s_col};'>{s_val}%</div>"
+            f"</div>"
+        )
+
+    render_html(f"""
+    <div style="background:#141B29;border:1px solid #253047;border-radius:8px;padding:12px 14px;margin-bottom:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <div style="font-size:12.5px;font-weight:600;color:#E8EAED;">Live ATS Score Progression & Section Health</div>
+            <div style="font-size:12px;color:#BDC1C6;">
+                Initial: <b>{baseline_score}%</b> &nbsp;|&nbsp; Current: <b style="color:{score_col};">{score_val}%</b>
+                &nbsp;|&nbsp; Net Improvement: <b style="color:{gain_col};">{gain_sign}{total_gain}%</b>
+            </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">{step_pills}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">{sec_badges}</div>
+    </div>
+    """)
+
+    # -------------------------------------------------------------------------
+    # INTERACTIVE FINDINGS & USER FEEDBACK STUDIO
+    # -------------------------------------------------------------------------
+    all_findings = report.get("findings") or []
+    skipped_ids = set(st.session_state.get("manual_ats_skipped_ids") or [])
+    resolved_ids = set(st.session_state.get("manual_ats_resolved_ids") or [])
+    open_findings = [f for f in all_findings if f.get("id") not in skipped_ids and f.get("id") not in resolved_ids]
+
+    miss_list = [f for f in open_findings if f.get("category") == "missing_piece"]
+    unwanted_list = [f for f in open_findings if f.get("category") == "unwanted"]
+    improve_list = [f for f in open_findings if f.get("category") == "improvable"]
+
+    st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #8AB4F8; margin: 8px 0 4px 0;'>Interactive ATS Line-by-Line Diagnostic & Feedback Studio</div>", unsafe_allow_html=True)
+    st.caption("Review Missing Pieces, Unwanted Fluff, and Improvable Lines below. Enter your factual feedback for each item and rework step-by-step to watch your ATS score climb.")
+
+    batch_c1, batch_c2, batch_c3 = st.columns([1.4, 1.4, 1.2])
+    with batch_c1:
+        apply_filled_btn = st.button(
+            f"Apply All Entered Feedback ({len(open_findings)} Open)",
+            type="primary",
+            use_container_width=True,
+            key=f"batch_apply_ats_{m_jid}",
+            disabled=(len(open_findings) == 0),
+        )
+    with batch_c2:
+        auto_clean_candidates = [
+            f for f in open_findings
+            if f.get("category") == "unwanted" or str(f.get("id", "")).startswith(("imp-frame", "imp-verb", "imp-repverb"))
+        ]
+        auto_clean_btn = st.button(
+            f"Auto-Clean Safe Fluff, Verbs & Synonyms ({len(auto_clean_candidates)})",
+            type="secondary",
+            use_container_width=True,
+            key=f"auto_clean_ats_{m_jid}",
+            disabled=(len(auto_clean_candidates) == 0),
+        )
+    with batch_c3:
+        if skipped_ids and st.button(f"Restore {len(skipped_ids)} Skipped Item(s)", use_container_width=True, key=f"restore_skip_{m_jid}"):
+            st.session_state["manual_ats_skipped_ids"] = []
+            st.rerun()
+
+    if auto_clean_btn and auto_clean_candidates:
+        batch_safe = []
+        for f in auto_clean_candidates:
+            batch_safe.append({
+                "id": f["id"],
+                "category": f["category"],
+                "section": f.get("section", ""),
+                "title": f.get("title", ""),
+                "excerpt": f.get("excerpt", ""),
+                "question_for_user": f.get("question_for_user", ""),
+                "user_feedback": f.get("suggested_default") or "Apply safe cleanup without fabrication",
+                "action": "remove" if str(f.get("suggested_default", "")).lower() == "remove" else "apply",
+            })
+        _run_manual_ats_rework_items(batch_safe, parsed_jd, action_label="Safe Fluff & Synonym Cleanup")
+
+    if apply_filled_btn and open_findings:
+        collected_batch = []
+        for f in open_findings:
+            w_key = f"fb_input_{m_jid}_{f['id']}"
+            fb_txt = (st.session_state.get(w_key) or "").strip()
+            # Avoid injecting missing keywords if user left feedback blank
+            if f.get("category") == "missing_piece" and not fb_txt:
+                continue
+            if not fb_txt:
+                continue
+            collected_batch.append({
+                "id": f["id"],
+                "category": f["category"],
+                "section": f.get("section", ""),
+                "title": f.get("title", ""),
+                "excerpt": f.get("excerpt", ""),
+                "question_for_user": f.get("question_for_user", ""),
+                "user_feedback": fb_txt,
+                "action": "remove" if fb_txt.lower() in {"remove", "delete", "drop"} else "apply",
+            })
+        if collected_batch:
+            _run_manual_ats_rework_items(collected_batch, parsed_jd, action_label=f"Batch Rework ({len(collected_batch)} items)")
+        else:
+            st.warning("Type your factual feedback or confirm suggestions in at least one finding box below before clicking Batch Apply.")
+
+    def _render_findings_list(items: List[Dict[str, Any]], empty_msg: str, primary_verb: str):
+        if not items:
+            st.success(empty_msg)
+            return
+        for idx, item in enumerate(items):
+            fid = item["id"]
+            sev = item.get("severity", "Medium")
+            sev_col = "#F28B82" if sev == "Critical" else ("#FDD663" if sev == "High" else "#8AB4F8")
+            sec_lbl = html.escape(item.get("section", "General"))
+            title_lbl = html.escape(item.get("title", "ATS Issue"))
+            excerpt_lbl = html.escape(item.get("excerpt", ""))
+            reason_lbl = html.escape(item.get("reason", ""))
+            rec_lbl = html.escape(item.get("recommendation", ""))
+            gain_lbl = html.escape(item.get("estimated_gain", "+1.5%"))
+
+            render_html(f"""
+            <div style="background:#141B29;border:1px solid #253047;border-left:3px solid {sev_col};border-radius:7px;padding:10px 14px;margin-top:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:5px;">
+                    <div style="font-size:12.5px;font-weight:600;color:#E8EAED;">
+                        <span style="background:rgba(255,255,255,0.06);color:{sev_col};border:1px solid {sev_col};border-radius:4px;padding:1px 6px;font-size:10px;margin-right:6px;">{sev}</span>
+                        {title_lbl}
+                    </div>
+                    <div style="font-size:11px;color:#9AA0A6;">Section: <b style="color:#BDC1C6;">{sec_lbl}</b> &nbsp;|&nbsp; Est. Gain: <b style="color:#81C995;">{gain_lbl}</b></div>
+                </div>
+                <div style="background:#0F141F;border:1px dashed #2E3B56;border-radius:5px;padding:6px 10px;font-family:monospace;font-size:11.5px;color:#D2E3FC;margin-bottom:5px;">{excerpt_lbl}</div>
+                <div style="font-size:11.5px;color:#BDC1C6;"><b>Why it matters:</b> {reason_lbl}</div>
+                <div style="font-size:11.5px;color:#81C995;margin-top:2px;"><b>Fix guidance:</b> {rec_lbl}</div>
+            </div>
+            """)
+
+            fb_col, act_col1, act_col2 = st.columns([3.0, 0.9, 0.55])
+            w_key = f"fb_input_{m_jid}_{fid}"
+            with fb_col:
+                user_fb_val = st.text_input(
+                    f"Feedback for {fid}",
+                    value=item.get("suggested_default", "") if w_key not in st.session_state else st.session_state[w_key],
+                    placeholder=item.get("question_for_user", "Enter factual context or metrics to apply..."),
+                    key=w_key,
+                    label_visibility="collapsed",
+                )
+            with act_col1:
+                btn_lbl = "Remove & Re-Score" if item.get("category") == "unwanted" and str(user_fb_val).strip().lower() in {"remove", "delete", "drop"} else primary_verb
+                if st.button(btn_lbl, key=f"apply_{m_jid}_{fid}", type="primary", use_container_width=True):
+                    clean_fb = (user_fb_val or "").strip()
+                    if item.get("category") == "missing_piece" and not clean_fb:
+                        st.warning("Please enter where you used this skill/requirement (or click Skip so we never fabricate).")
+                    else:
+                        chosen_fb = clean_fb or item.get("suggested_default") or "Apply targeted improvement"
+                        _run_manual_ats_rework_items(
+                            [{
+                                "id": fid,
+                                "category": item.get("category", ""),
+                                "section": item.get("section", ""),
+                                "title": item.get("title", ""),
+                                "excerpt": item.get("excerpt", ""),
+                                "question_for_user": item.get("question_for_user", ""),
+                                "user_feedback": chosen_fb,
+                                "action": "remove" if chosen_fb.lower() in {"remove", "delete", "drop"} else "apply",
+                            }],
+                            parsed_jd,
+                            action_label=f"Rework: {item.get('title', 'ATS Fix')[:38]}",
+                        )
+            with act_col2:
+                if st.button("Skip", key=f"skip_{m_jid}_{fid}", use_container_width=True):
+                    sk = set(st.session_state.get("manual_ats_skipped_ids") or [])
+                    sk.add(fid)
+                    st.session_state["manual_ats_skipped_ids"] = list(sk)
+                    st.rerun()
+
+    f_tab1, f_tab2, f_tab3 = st.tabs([
+        f"Missing Pieces ({len(miss_list)})",
+        f"Unwanted / Fluff ({len(unwanted_list)})",
+        f"Parts That Can Be Improved ({len(improve_list)})",
+    ])
+    with f_tab1:
+        _render_findings_list(miss_list, "All missing piece checks resolved or skipped!", "Add & Re-Score")
+    with f_tab2:
+        _render_findings_list(unwanted_list, "Zero unwanted filler phrases, pronouns, or weak fluff lines remaining!", "Clean & Re-Score")
+    with f_tab3:
+        _render_findings_list(improve_list, "All bullet STAR impact, verb, and synonym checks resolved!", "Rework & Re-Score")
+
+    st.markdown("---")
+
     # Split: Detailed Multi-Perspective AI Review + Keywords | Interactive Pro ATS Chat
     rep_col, chat_col = st.columns([1.05, 1.05], gap="large")
 
@@ -3974,8 +4282,8 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
         elif p_btn_syn:
             quick_m_prompt = "Apply framing synonyms to match the target JD terminology without fabricating any experience."
         elif p_btn_miss:
-            miss_list = ", ".join(report["missing_must_haves"][:5]) or "target requirements"
-            quick_m_prompt = f"Review my missing must-haves ({miss_list}). Tell me which ones align with my real background and update my Core Technical Skills or summary carefully."
+            miss_list_txt = ", ".join(report["missing_must_haves"][:5]) or "target requirements"
+            quick_m_prompt = f"Review my missing must-haves ({miss_list_txt}). Tell me which ones align with my real background and update my Core Technical Skills or summary carefully."
         elif p_btn_star:
             quick_m_prompt = f"Tune summary for {parsed_jd['company_name']} and strengthen my weakest experience bullets with stronger STAR action verbs and metrics."
 
@@ -4013,8 +4321,110 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
                         st.session_state["manual_ats_doc_md"] = updated_clean
                         st.session_state.pop("manual_ats_doc_editor", None)
                         st.session_state[f"active_doc_md_{m_jid}"] = updated_clean
-                        st.success("Candidate document updated! Click 'Open in Document Tailor Workbench' or export PDF directly.")
-                        st.rerun()
+                        st.session_state.pop("manual_ats_pdf_ready", None)
+                        _run_manual_ats_rework_items(
+                            [{
+                                "id": f"chat-edit-{int(time.time())}",
+                                "category": "improvable",
+                                "section": "Chat Tailor",
+                                "title": "Chat EditApplied",
+                                "excerpt": "",
+                                "user_feedback": "skip",
+                                "action": "skip",
+                            }],
+                            parsed_jd,
+                            action_label="AI Chat Tailor Re-Score",
+                        )
+
+    # -------------------------------------------------------------------------
+    # FINAL ATS SCORE & TAILORED DOCUMENT DOWNLOAD PANEL
+    # -------------------------------------------------------------------------
+    st.markdown("---")
+    render_html(f"""
+    <div style="background:#141B29;border:1px solid #253047;border-top:3px solid {score_col};border-radius:8px;padding:14px 18px;margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+            <div>
+                <div style="font-size:11px;color:#9AA0A6;text-transform:uppercase;letter-spacing:0.05em;">Final Tailored ATS Readiness Summary</div>
+                <div style="font-size:16px;font-weight:700;color:#E8EAED;margin-top:2px;">{html.escape(parsed_jd['title'])} @ {html.escape(parsed_jd['company_name'])}</div>
+                <div style="font-size:12px;color:#BDC1C6;margin-top:2px;">
+                    Steps Completed: <b>{max(0, len(history_steps) - 1)}</b> &nbsp;|&nbsp;
+                    Findings Resolved: <b>{len(resolved_ids)}</b> &nbsp;|&nbsp;
+                    Remaining Open: <b>{len(open_findings)}</b>
+                </div>
+            </div>
+            <div style="display:flex;gap:18px;align-items:center;">
+                <div style="text-align:right;">
+                    <div style="font-size:10px;color:#9AA0A6;">INITIAL SCORE</div>
+                    <div style="font-size:20px;font-weight:700;color:#BDC1C6;">{baseline_score}%</div>
+                </div>
+                <div style="font-size:18px;color:#8AB4F8;">-></div>
+                <div style="text-align:right;">
+                    <div style="font-size:10px;color:#9AA0A6;">FINAL SCORE</div>
+                    <div style="font-size:26px;font-weight:700;color:{score_col};">{score_val}% <span style="font-size:14px;color:{gain_col};">({gain_sign}{total_gain}%)</span></div>
+                </div>
+            </div>
+        </div>
+    </div>
+    """)
+
+    if len(history_steps) > 1:
+        with st.expander("View Complete Step-by-Step Rework & Score Changelog", expanded=False):
+            for hs in history_steps:
+                d_v = hs.get("delta", 0.0)
+                st.markdown(f"**Step {hs.get('step', 0)} — {hs.get('label')}**: `{hs.get('score')}%` (`{'+' if d_v >= 0 else ''}{d_v}%`)")
+                for ch in hs.get("changes", []):
+                    st.markdown(f"  - {ch}")
+
+    exp_c1, exp_c2, exp_c3 = st.columns(3)
+    sanitized_manual_fn = sanitize_filename(parsed_jd["title"], parsed_jd["company_name"], "Manual_ATS")
+    md_fn = sanitized_manual_fn.replace(".pdf", ".md") if sanitized_manual_fn.lower().endswith(".pdf") else f"{sanitized_manual_fn}.md"
+    final_doc_text = st.session_state.get("manual_ats_doc_md", "")
+
+    with exp_c1:
+        try:
+            final_pdf_bytes = compile_markdown_to_pdf(
+                md_text=final_doc_text,
+                role_title=parsed_jd["title"],
+                company_name=parsed_jd["company_name"],
+                portal="Manual_ATS",
+            )
+            st.download_button(
+                label=f"Download Final PDF ({score_val}% ATS)",
+                data=final_pdf_bytes,
+                file_name=sanitized_manual_fn,
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True,
+                key="manual_final_pdf_dl",
+            )
+        except Exception as pdf_ex:
+            st.error(f"PDF Build Error: {pdf_ex}")
+
+    with exp_c2:
+        st.download_button(
+            label="Download Final Markdown (.md)",
+            data=final_doc_text.encode("utf-8"),
+            file_name=md_fn,
+            mime="text/markdown",
+            use_container_width=True,
+            key="manual_final_md_dl",
+        )
+
+    with exp_c3:
+        if st.button("Recalculate Fresh Full Audit Now", type="secondary", use_container_width=True, key=f"rescan_full_{m_jid}"):
+            _run_manual_ats_rework_items(
+                [{
+                    "id": "rescan-check",
+                    "category": "improvable",
+                    "section": "Document Structure",
+                    "title": "Full Refresh Check",
+                    "excerpt": "",
+                    "user_feedback": "skip",
+                    "action": "skip",
+                }],
+                parsed_jd,
+                action_label="Full Recalculation Scan",
+            )
 
 # -----------------------------------------------------------------------------
 # Component: Admin Job Sync Engine Module
