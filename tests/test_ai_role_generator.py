@@ -62,3 +62,43 @@ def test_build_verified_job_links():
 
     assert "naukri.com" in links["naukri_jobs"]
     assert "careers.google.com" in links["career_portal"]
+
+
+def test_validate_gemini_key_discovers_active_models(monkeypatch):
+    """Ensure new user keys supporting only gemini-2.5-flash validate without hitting retired gemini-1.5-flash 404."""
+    from unittest.mock import Mock
+    import core.ai_role_generator as arg_mod
+
+    called_urls = []
+
+    def fake_get(url, timeout=8):
+        called_urls.append(url)
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "models": [
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        }
+        return resp
+
+    def fake_post(url, json=None, timeout=8, **kwargs):
+        called_urls.append(url)
+        resp = Mock()
+        if "gemini-2.5-flash" in url:
+            resp.status_code = 200
+            resp.json.return_value = {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]}
+        else:
+            resp.status_code = 404
+            resp.text = "not found"
+        return resp
+
+    monkeypatch.setattr(arg_mod.requests, "get", fake_get)
+    monkeypatch.setattr(arg_mod.requests, "post", fake_post)
+
+    ok, msg = AIRoleGenerator.validate_gemini_key("AIzaTestNewAccountKey")
+    assert ok is True
+    assert "gemini-2.5-flash" in msg
+    assert not any("gemini-1.5-flash" in u for u in called_urls)
+

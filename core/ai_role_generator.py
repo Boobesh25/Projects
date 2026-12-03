@@ -16,6 +16,135 @@ import urllib.parse
 from typing import Dict, Any, List, Optional, Tuple
 import requests
 
+GEMINI_PREFERRED_MODELS: Tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-2.5-pro",
+)
+
+
+def discover_gemini_models(api_key: str, timeout: int = 8) -> Tuple[List[str], Optional[str]]:
+    """
+    Queries Google AI Studio /v1beta/models for the caller's API key and returns
+    active text-generation Gemini models ordered by speed & compatibility.
+    """
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return [], "API key cannot be empty."
+
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={clean_key}"
+        r = requests.get(url, timeout=timeout)
+        if r.status_code in (400, 401, 403):
+            try:
+                err_msg = r.json().get("error", {}).get("message", "API key rejected by Google AI Studio.")
+            except Exception:
+                err_msg = r.text[:160]
+            return [], f"Google AI Studio error ({r.status_code}): {err_msg}"
+        if r.status_code == 200:
+            raw_models = r.json().get("models", []) or []
+            active: List[str] = []
+            for m in raw_models:
+                name = (m.get("name") or "").replace("models/", "").strip()
+                methods = m.get("supportedGenerationMethods") or []
+                low = name.lower()
+                if (
+                    name
+                    and "gemini" in low
+                    and "generateContent" in methods
+                    and not any(bad in low for bad in ("embedding", "imagen", "veo", "aqa", "tts", "audio", "robotics", "computer-use"))
+                ):
+                    active.append(name)
+            if active:
+                ordered: List[str] = [pm for pm in GEMINI_PREFERRED_MODELS if pm in active]
+                for am in active:
+                    if am not in ordered and ("flash" in am.lower() or "pro" in am.lower()):
+                        ordered.append(am)
+                for am in active:
+                    if am not in ordered:
+                        ordered.append(am)
+                return ordered[:8], None
+    except Exception:
+        pass
+
+    return list(GEMINI_PREFERRED_MODELS), None
+
+
+def post_gemini_generate(
+    api_key: str,
+    payload: Dict[str, Any],
+    timeout: int = 25,
+    stream: bool = False,
+) -> Tuple[Optional[requests.Response], Optional[str], Optional[str]]:
+    """
+    Executes a Gemini generateContent / streamGenerateContent request with automatic
+    model fallback across active v1beta models (and dynamic /models discovery on 404).
+    Returns (response, model_used, error_message).
+    """
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return None, None, "API key cannot be empty."
+
+    action = "streamGenerateContent?alt=sse&" if stream else "generateContent?"
+    tried: List[str] = []
+    last_err: Optional[str] = None
+
+    def _attempt(model_list: List[str]) -> Tuple[Optional[requests.Response], Optional[str]]:
+        nonlocal last_err
+        for model in model_list:
+            if model in tried:
+                continue
+            tried.append(model)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{action}key={clean_key}"
+            try:
+                r = requests.post(
+                    url,
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                    stream=stream,
+                    timeout=timeout,
+                )
+                if r.status_code == 200:
+                    return r, model
+                if r.status_code in (400, 401, 403):
+                    try:
+                        err_msg = r.json().get("error", {}).get("message", "API key rejected by Google AI Studio.")
+                    except Exception:
+                        err_msg = r.text[:140]
+                    # 400 can also mean unsupported field/model in rare cases; only short-circuit on key errors
+                    if "api key" in err_msg.lower() or r.status_code in (401, 403):
+                        last_err = f"Google AI Studio error ({r.status_code}): {err_msg}"
+                        return None, None
+                    last_err = f"Google AI error ({r.status_code}) on {model}: {err_msg}"
+                    continue
+                if r.status_code == 429:
+                    last_err = f"Google Gemini quota/rate limit (429) on {model}. Wait briefly or enable AI Studio billing."
+                    continue
+                last_err = f"Google AI returned status {r.status_code} on {model}: {r.text[:140]}"
+            except Exception as exc:
+                last_err = f"Connection error calling Google Gemini ({model}): {exc}"
+        return None, None
+
+    resp, used = _attempt(list(GEMINI_PREFERRED_MODELS[:4]))
+    if resp is not None:
+        return resp, used, None
+
+    # If none of the static preferred models succeeded (e.g. account only has newer/custom models), query live /models
+    if not last_err or "error (401)" not in last_err and "error (403)" not in last_err and "api key" not in (last_err or "").lower():
+        discovered, disc_err = discover_gemini_models(clean_key, timeout=min(8, timeout))
+        if disc_err:
+            return None, None, disc_err
+        remaining = [m for m in discovered if m not in tried]
+        if remaining:
+            resp2, used2 = _attempt(remaining)
+            if resp2 is not None:
+                return resp2, used2, None
+
+    return None, None, last_err or "Could not complete Google Gemini request."
+
+
 class AIRoleGenerator:
     """Intelligent AI-driven role inference and verified company URL builder."""
 
@@ -26,17 +155,19 @@ class AIRoleGenerator:
     def validate_gemini_key(cls, api_key: str) -> Tuple[bool, str]:
         """
         Validates the user's Gemini API key live against Google AI Studio / Gemini endpoint.
-        Does not enforce rigid prefix checks: any provided key is tested live against the API.
+        Discovers active models enabled on the caller's project instead of hardcoding deprecated models.
         Returns (is_valid, message).
         """
         clean_key = (api_key or "").strip()
         if not clean_key:
             return False, "API key cannot be empty."
 
-        # Test against gemini-2.0-flash and gemini-1.5-flash
-        models_to_test = ["gemini-2.0-flash", "gemini-1.5-flash"]
+        models_to_test, disc_err = discover_gemini_models(clean_key, timeout=8)
+        if disc_err:
+            return False, disc_err
+
         last_error = "Could not validate key with Google AI Studio."
-        for model in models_to_test:
+        for model in models_to_test[:5]:
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={clean_key}"
                 payload = {
@@ -52,8 +183,13 @@ class AIRoleGenerator:
                     except Exception:
                         err_msg = r.text[:140]
                     return False, f"Google AI Studio error ({r.status_code}): {err_msg}"
+                elif r.status_code == 429:
+                    last_error = (
+                        f"API key is recognized by Google AI Studio, but free-tier quota/rate limit (429) "
+                        f"is currently exhausted on {model}. Wait 1 minute or check AI Studio billing/limits."
+                    )
                 else:
-                    last_error = f"Google AI returned status {r.status_code}: {r.text[:120]}"
+                    last_error = f"Google AI returned status {r.status_code} ({model}): {r.text[:140]}"
             except Exception as e:
                 last_error = f"Connection error validating key: {str(e)}"
 
@@ -168,7 +304,6 @@ class AIRoleGenerator:
         api_key: str
     ) -> Optional[Dict[str, Any]]:
         """Calls Google Gemini API to analyze candidate profile depth and infer roles."""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
         prompt = f"""
 You are an expert Principal Technical Recruiter and Staff Engineering Bar Raiser.
 Analyze this candidate's verified technical profile.
@@ -202,8 +337,8 @@ Provide output ONLY as valid parseable JSON matching this schema:
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1200}
         }
         try:
-            r = requests.post(url, json=payload, timeout=12)
-            if r.status_code == 200:
+            r, _, _ = post_gemini_generate(api_key, payload, timeout=12)
+            if r is not None and r.status_code == 200:
                 raw_txt = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                 # Remove markdown fences ```json ... ```
                 cleaned = re.sub(r"^```(?:json)?\s*", "", raw_txt)

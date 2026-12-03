@@ -981,19 +981,22 @@ OUTPUT FORMAT (Markdown with these 5 exact headings):
                     continue
         else:
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={clean_key}"
-                r = requests.post(
-                    url,
-                    json={
+                try:
+                    from core.ai_role_generator import post_gemini_generate
+                except ImportError:
+                    from ai_role_generator import post_gemini_generate
+                r, model_used, _ = post_gemini_generate(
+                    clean_key,
+                    {
                         "contents": [{"parts": [{"text": f"{system_msg}\n\n{user_prompt}"}]}],
                         "generationConfig": {"temperature": 0.2, "maxOutputTokens": max_tokens},
                     },
                     timeout=40,
                 )
-                if r.status_code == 200:
+                if r is not None and r.status_code == 200:
                     txt = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                     if txt:
-                        return txt, "Google Gemini (2.0 Flash)"
+                        return txt, f"Google Gemini ({model_used or 'flash'})"
             except Exception:
                 pass
         return None, None

@@ -532,7 +532,6 @@ STRICT OPERATIONAL RULES:
                 contents.append({"role": role, "parts": [{"text": h.get("content", "")}]})
             contents.append({"role": "user", "parts": [{"text": message}]})
 
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse&key={effective_key}"
             payload = {
                 "contents": contents,
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -540,8 +539,12 @@ STRICT OPERATIONAL RULES:
             }
 
             try:
-                r = requests.post(url, json=payload, stream=True, timeout=35)
-                if r.status_code == 200:
+                try:
+                    from core.ai_role_generator import post_gemini_generate
+                except ImportError:
+                    from ai_role_generator import post_gemini_generate
+                r, _, _ = post_gemini_generate(effective_key, payload, timeout=35, stream=True)
+                if r is not None and r.status_code == 200:
                     for line in r.iter_lines(decode_unicode=True):
                         if line and line.startswith("data:"):
                             try:

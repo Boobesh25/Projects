@@ -641,7 +641,6 @@ class DocumentProfileAnalyzer:
     @classmethod
     def _extract_via_gemini(cls, text: str, api_key: str) -> Dict[str, Any]:
         """Uses Gemini API to extract exhaustive structured profile JSON."""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
         prompt = f"""
 You are an expert HR Parser and Resume-as-Code compiler.
 Analyze this raw candidate document and extract ALL sections into JSON matching this exact structure:
@@ -732,8 +731,12 @@ Raw Document Text:
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"response_mime_type": "application/json", "temperature": 0.1}
         }
-        r = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=30)
-        if r.status_code == 200:
+        try:
+            from core.ai_role_generator import post_gemini_generate
+        except ImportError:
+            from ai_role_generator import post_gemini_generate
+        r, _, _ = post_gemini_generate(api_key, payload, timeout=30)
+        if r is not None and r.status_code == 200:
             import json
             raw_json = r.json()["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(raw_json)

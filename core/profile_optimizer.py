@@ -320,13 +320,16 @@ Output JSON only matching this schema:
                 pass
         else:
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={clean_key}"
+                try:
+                    from core.ai_role_generator import post_gemini_generate
+                except ImportError:
+                    from ai_role_generator import post_gemini_generate
                 payload = {
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {"response_mime_type": "application/json", "temperature": 0.15}
                 }
-                r = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=25)
-                if r.status_code == 200:
+                r, _, _ = post_gemini_generate(clean_key, payload, timeout=25)
+                if r is not None and r.status_code == 200:
                     raw_json = r.json()["candidates"][0]["content"]["parts"][0]["text"]
                     return json.loads(raw_json)
             except Exception:
@@ -776,7 +779,10 @@ CRITICAL RULES:
                 pass
         else:
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={effective_api_key}"
+                try:
+                    from core.ai_role_generator import post_gemini_generate
+                except ImportError:
+                    from ai_role_generator import post_gemini_generate
                 payload = {
                     "contents": [
                         {"parts": [{"text": f"EXISTING CANDIDATE DOCUMENT:\n\n{existing_md}\n\nUSER PROMPT DIRECTIVE:\n{prompt_directive}\n\nPlease update the existing document accordingly."}]}
@@ -784,8 +790,8 @@ CRITICAL RULES:
                     "systemInstruction": {"parts": [{"text": system_instruction}]},
                     "generationConfig": {"temperature": 0.2}
                 }
-                r = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=35)
-                if r.status_code == 200:
+                r, _, _ = post_gemini_generate(effective_api_key, payload, timeout=35)
+                if r is not None and r.status_code == 200:
                     text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                     if text.startswith("```"):
                         lines = text.split("\n")
