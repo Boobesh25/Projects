@@ -1942,7 +1942,7 @@ def _validate_llm_key_live(provider: str, api_key: str) -> tuple:
         r_val = requests.post(
             f"{active_api}/api/user/validate-key",
             json={"api_key": clean_k, "provider": (provider or "").lower()},
-            timeout=12,
+            timeout=20,
         )
         if r_val.status_code == 200:
             data = r_val.json()
@@ -1996,7 +1996,18 @@ def render_login():
                             payload = {"email": clean_email}
                             if clean_name:
                                 payload["name"] = clean_name
-                            r = requests.post(f"{active_api}/api/auth/dev-login", json=payload, timeout=8)
+                            r = None
+                            last_conn_err = None
+                            for attempt in range(2):
+                                try:
+                                    r = requests.post(f"{active_api}/api/auth/dev-login", json=payload, timeout=20)
+                                    break
+                                except requests.exceptions.RequestException as req_err:
+                                    last_conn_err = req_err
+                                    if attempt == 0:
+                                        time.sleep(0.8)
+                            if r is None:
+                                raise last_conn_err
                             if r.status_code == 200:
                                 data = r.json()
                                 st.session_state.token = data["token"]
@@ -2037,7 +2048,7 @@ def render_login():
                     if sanitized_url:
                         st.session_state.api_base_url = sanitized_url
                         try:
-                            t_r = requests.get(f"{sanitized_url}/api/health", timeout=5)
+                            t_r = requests.get(f"{sanitized_url}/api/health", timeout=12)
                             if t_r.status_code == 200:
                                 st.success(f"Connection OK: {t_r.json().get('status', 'healthy')}")
                             else:
