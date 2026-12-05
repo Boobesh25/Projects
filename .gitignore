@@ -46,6 +46,7 @@ docker-compose.override.yml
 exports/
 google_drive_export/
 google_drive_backups/
+data/analysis_cache/
 *.pdf
 *.docx
 *.xlsx

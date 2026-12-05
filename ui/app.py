@@ -108,13 +108,25 @@ def resolve_career_url(item: Optional[Dict[str, Any]], company_name: str) -> str
             return raw_url
     return CompanyService.get_official_career_url(company_name)
 
+def _normalize_source_channel(channel: Optional[str], url: str = "") -> str:
+    """Normalizes granular ATS/feed channel names into Career Page, LinkedIn, or Naukri."""
+    raw = (channel or "").strip()
+    if not raw and url:
+        raw = CompanyService.get_channel_from_url(url) or ""
+    low = raw.lower()
+    if "linkedin" in low:
+        return "LinkedIn"
+    if "naukri" in low:
+        return "Naukri"
+    return "Career Page"
+
+
 def get_source_pill_html(channel: Optional[str]) -> str:
     """Renders a styled badge indicating the originating source channel."""
-    ch = (channel or "Career Page").strip()
-    ch_low = ch.lower()
-    if "linkedin" in ch_low:
+    norm = _normalize_source_channel(channel)
+    if norm == "LinkedIn":
         return '<span class="source-pill-linkedin">LinkedIn</span>'
-    elif "naukri" in ch_low:
+    elif norm == "Naukri":
         return '<span class="source-pill-naukri">Naukri</span>'
     else:
         return '<span class="source-pill-career">Career Page</span>'
@@ -2014,6 +2026,7 @@ def render_login():
                                 st.session_state.user_info = data
                                 st.session_state.is_onboarded = data["is_onboarded"]
                                 st.session_state.logged_out = False
+                                st.session_state["_sync_auth_cookie"] = True
                                 st.session_state.onboard_yaml = None
                                 st.session_state.onboard_meta = None
                                 st.session_state.reupload_yaml = None
@@ -2027,36 +2040,7 @@ def render_login():
                             else:
                                 st.error(f"Sign-in failed ({r.status_code}): {r.text}")
                         except Exception as e:
-                            st.error(f"""
-                            **Cannot connect to API service at `{active_api}`**
-                            
-                            **Error:** {e}
-                            
-                            **Tips:**
-                            - If running on Streamlit Cloud, expand the **API Server Connection Settings** below and enter your active Cloudflare tunnel URL.
-                            - Or configure `API_BASE_URL` in your Streamlit Cloud Secrets.
-                            """)
-
-            # Direct In-UI API Server Connection Settings
-            curr_endpoint = st.session_state.get("api_base_url", API_BASE)
-            is_local = "localhost" in curr_endpoint or "127.0.0.1" in curr_endpoint
-            with st.expander("API Server Connection Settings (Cloudflare Tunnel / Custom URL)", expanded=is_local):
-                st.caption("Configure the backend API URL when deploying frontend on Streamlit Cloud:")
-                custom_url = st.text_input("Backend API Endpoint", value=curr_endpoint, placeholder="https://<tunnel-id>.trycloudflare.com", key="login_api_url_input")
-                if st.button("Apply & Test Endpoint", key="apply_api_endpoint_btn", use_container_width=True):
-                    sanitized_url = custom_url.strip().rstrip("/")
-                    if sanitized_url:
-                        st.session_state.api_base_url = sanitized_url
-                        try:
-                            t_r = requests.get(f"{sanitized_url}/api/health", timeout=12)
-                            if t_r.status_code == 200:
-                                st.success(f"Connection OK: {t_r.json().get('status', 'healthy')}")
-                            else:
-                                st.warning(f"Server responded with status {t_r.status_code}")
-                        except Exception as conn_err:
-                            st.warning(f"Endpoint saved, but test request failed: {conn_err}")
-                        time.sleep(0.5)
-                        st.rerun()
+                            st.error(f"Cannot connect to API service: {e}")
 
 def _rebuild_analysis_buckets(all_results: List[Dict[str, Any]], total_override: Optional[int] = None) -> Dict[str, Any]:
     """Rebuilds sorted score-bracket buckets from incremental or completed Pro ATS results."""
@@ -2092,13 +2076,63 @@ def _rebuild_analysis_buckets(all_results: List[Dict[str, Any]], total_override:
     }
 
 
-def _start_background_analysis_job(payload: Dict[str, Any], navigate_to_results: bool = True) -> bool:
-    """Dispatches non-blocking /api/analyze/start (falling back to /api/analyze if unavailable)."""
+def _load_cached_analysis_state(include_results: bool = True) -> Dict[str, Any]:
+    """Queries /api/analyze/cached for today's cached evaluation & newly synced jobs delta."""
     active_api = st.session_state.get("api_base_url", API_BASE).rstrip("/")
     try:
-        r = requests.post(f"{active_api}/api/analyze/start", json=payload, headers=get_auth_headers(), timeout=15)
+        r = requests.get(
+            f"{active_api}/api/analyze/cached",
+            params={"include_results": "true" if include_results else "false"},
+            headers=get_auth_headers(),
+            timeout=15,
+        )
+        st.session_state["analysis_cache_checked_at"] = time.time()
+        if r.status_code != 200:
+            return st.session_state.get("analysis_cache_meta", {})
+        data = r.json()
+        meta = {
+            "status": data.get("status", "IDLE"),
+            "has_cached_results": bool(data.get("has_cached_results")),
+            "evaluated_today": bool(data.get("evaluated_today")),
+            "last_analyzed_at": data.get("last_analyzed_at"),
+            "active_jobs_in_db": data.get("active_jobs_in_db", 0),
+            "evaluated_jobs_count": data.get("evaluated_jobs_count", 0),
+            "new_jobs_available": bool(data.get("new_jobs_available")),
+            "new_jobs_count": int(data.get("new_jobs_count", 0) or 0),
+        }
+        st.session_state["analysis_cache_meta"] = meta
+        if include_results and data.get("has_cached_results") and isinstance(data.get("results"), dict):
+            st.session_state.analysis_results = data["results"]
+            st.session_state["bg_analysis_running"] = False
+            st.session_state["bg_analysis_error"] = None
+        if meta["status"] == "RUNNING":
+            _poll_background_analysis_once()
+        return meta
+    except Exception:
+        return st.session_state.get("analysis_cache_meta", {})
+
+
+def _start_background_analysis_job(
+    payload: Dict[str, Any],
+    navigate_to_results: bool = True,
+    force: bool = False,
+) -> bool:
+    """Dispatches non-blocking /api/analyze/start (respecting daily cache unless force=True)."""
+    active_api = st.session_state.get("api_base_url", API_BASE).rstrip("/")
+    req_payload = dict(payload or {})
+    if "force" not in req_payload:
+        req_payload["force"] = bool(force)
+    try:
+        r = requests.post(f"{active_api}/api/analyze/start", json=req_payload, headers=get_auth_headers(), timeout=15)
         if r.status_code in (200, 202):
             meta = r.json()
+            if meta.get("cached") or str(meta.get("status", "")).upper() == "COMPLETED":
+                st.session_state["bg_analysis_running"] = False
+                st.session_state["bg_analysis_error"] = None
+                _load_cached_analysis_state(include_results=True)
+                if navigate_to_results:
+                    st.session_state.nav_selection = "Results & Recommendations"
+                return True
             st.session_state["bg_analysis_running"] = True
             st.session_state["bg_analysis_task_id"] = meta.get("task_id")
             st.session_state["bg_analysis_since"] = 0
@@ -2114,7 +2148,7 @@ def _start_background_analysis_job(payload: Dict[str, Any], navigate_to_results:
             return True
         if r.status_code == 404:
             # Fallback to synchronous endpoint only if older backend lacks /start
-            r_sync = requests.post(f"{active_api}/api/analyze", json=payload, headers=get_auth_headers(), timeout=90)
+            r_sync = requests.post(f"{active_api}/api/analyze", json=req_payload, headers=get_auth_headers(), timeout=90)
             if r_sync.status_code == 200:
                 st.session_state.analysis_results = r_sync.json()
                 st.session_state["bg_analysis_running"] = False
@@ -2163,6 +2197,9 @@ def _poll_background_analysis_once() -> bool:
         if status_str in ("COMPLETED", "FAILED", "CANCELLED", "IDLE"):
             was_running = bool(st.session_state.get("bg_analysis_running"))
             st.session_state["bg_analysis_running"] = False
+            if was_running and status_str == "COMPLETED":
+                st.session_state["analysis_cache_checked_at"] = 0
+                _load_cached_analysis_state(include_results=False)
             return was_running
         st.session_state["bg_analysis_running"] = True
         return True
@@ -2192,7 +2229,13 @@ def _preload_manual_ats_from_job(item: Dict[str, Any]):
             "location": item.get("location", "Not Specified"),
             "work_mode": item.get("work_mode", "Hybrid / Remote"),
             "experience_asked": item.get("experience_asked", "N/A"),
+            "min_exp": item.get("min_exp"),
+            "max_exp": item.get("max_exp"),
+            "must_have_skills": item.get("must_have_skills") or (pro_rep.get("parsed_job_data") or {}).get("must_have_skills") or [],
+            "nice_to_have_skills": item.get("nice_to_have_skills") or (pro_rep.get("parsed_job_data") or {}).get("nice_to_have_skills") or [],
             "skills_required": item.get("skills_required", []),
+            "source_channel": item.get("source_channel", "Career Page"),
+            "url": item.get("job_apply_url") or item.get("url") or "",
             "raw_description": item.get("raw_description") or item.get("raw_markdown") or "",
             "match_score": pro_rep.get("overall_score", item.get("ats_score", 0)),
         }
@@ -2209,12 +2252,66 @@ def _preload_manual_ats_from_job(item: Dict[str, Any]):
         }]
         st.session_state["manual_ats_resolved_ids"] = []
         st.session_state["manual_ats_skipped_ids"] = []
+        mj_list = [j for j in st.session_state.get("manual_ats_jobs", []) if j.get("job_id") != jid]
+        mj_list.insert(0, dict(full_rep["parsed_job_data"]))
+        st.session_state["manual_ats_jobs"] = mj_list
+    else:
+        st.session_state.pop("manual_ats_report", None)
+        st.session_state.pop("manual_ats_score_history", None)
+        st.session_state.pop("manual_ats_baseline_score", None)
 
 
 # -----------------------------------------------------------------------------
 # Main Application Console (High-Density JobRadar Console)
 # -----------------------------------------------------------------------------
+def _sync_browser_auth_cookie(token_val: Optional[str]):
+    """Persists or clears the active JWT in browser cookie so deep links/refreshes do not force re-login."""
+    import urllib.parse
+    if token_val:
+        enc = urllib.parse.quote(str(token_val), safe="")
+        js_stmt = f'pDoc.cookie = "jr_auth_token={enc}; path=/; max-age=86400; SameSite=Lax";'
+    else:
+        js_stmt = 'pDoc.cookie = "jr_auth_token=; path=/; max-age=0; SameSite=Lax";'
+    components.html(
+        f"""
+        <!-- cookie:{time.time_ns()} -->
+        <script>
+        (function() {{
+            const pDoc = window.parent && window.parent.document;
+            if (pDoc) {{ {js_stmt} }}
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
+
+
+def _reset_manual_ats_job_fields():
+    """Resets job-specific Manual ATS Pro inputs while keeping the user's loaded candidate document."""
+    for k in (
+        "manual_ats_role_in",
+        "manual_ats_comp_in",
+        "manual_ats_jd_text",
+        "manual_ats_role_widget",
+        "manual_ats_comp_widget",
+        "manual_ats_jd_widget",
+        "manual_ats_report",
+        "manual_ats_score_history",
+        "manual_ats_baseline_score",
+        "manual_ats_resolved_ids",
+        "manual_ats_skipped_ids",
+        "manual_ats_pdf_ready",
+        "_loaded_ats_qid",
+        "manual_ats_last_jd_file",
+    ):
+        st.session_state.pop(k, None)
+
+
 def render_main_dashboard():
+    if st.session_state.pop("_sync_auth_cookie", False) and st.session_state.get("token"):
+        _sync_browser_auth_cookie(st.session_state.token)
+
     # Automatically load active job catalog once per session without forcing redundant refreshes
     if not st.session_state.daily_jobs:
         load_daily_companies(target_count=5000, force_refresh=False)
@@ -2251,14 +2348,21 @@ def render_main_dashboard():
         st.session_state.selected_tailor_job_id = st.query_params.get("job_id")
     if "ats_job_id" in st.query_params:
         target_ats_jid = str(st.query_params.get("ats_job_id") or "")
-        if st.session_state.get("_loaded_ats_qid") != target_ats_jid and target_ats_jid:
+        if target_ats_jid:
+            if not st.session_state.get("analysis_results"):
+                _poll_background_analysis_once()
             pool_items = (st.session_state.get("analysis_results") or {}).get("all_results", []) + (st.session_state.get("daily_jobs") or [])
             for it in pool_items:
                 if str(it.get("job_id", "")) == target_ats_jid:
                     _preload_manual_ats_from_job(it)
                     st.session_state["_loaded_ats_qid"] = target_ats_jid
+                    st.session_state["_skip_fresh_ats_reset"] = True
                     st.session_state.nav_selection = "Manual ATS Pro Analyzer"
                     break
+            try:
+                st.query_params.clear()
+            except Exception:
+                pass
 
     # Enforce strict user session isolation
     if st.session_state.get("active_user_uid") != current_uid:
@@ -2347,8 +2451,19 @@ def render_main_dashboard():
         index=current_nav_idx,
         label_visibility="collapsed"
     )
+    prev_nav = st.session_state.get("_prev_nav_selection")
+    skip_ats_reset = st.session_state.pop("_skip_fresh_ats_reset", False)
     st.session_state.nav_selection = raw_selection
     selected_menu = raw_selection.strip()
+    if (
+        selected_menu == "Manual ATS Pro Analyzer"
+        and prev_nav is not None
+        and prev_nav != "Manual ATS Pro Analyzer"
+        and not skip_ats_reset
+    ):
+        # Opened cleanly from side panel: reset job-specific JD/report while preserving loaded resume/document
+        _reset_manual_ats_job_fields()
+    st.session_state["_prev_nav_selection"] = selected_menu
 
     st.sidebar.markdown("<br>", unsafe_allow_html=True)
 
@@ -2357,6 +2472,8 @@ def render_main_dashboard():
         with st.sidebar:
             with st.spinner("Syncing all companies from live feeds..."):
                 load_daily_companies(target_count=5000, force_refresh=True)
+                st.session_state["analysis_cache_checked_at"] = 0
+                _load_cached_analysis_state(include_results=False)
                 st.success(f"Synced {len(st.session_state.daily_jobs)} jobs across {len(st.session_state.daily_companies)} companies!")
                 time.sleep(1)
                 st.rerun()
@@ -2380,9 +2497,14 @@ def render_main_dashboard():
 
     if st.sidebar.button("Sign out", use_container_width=True, type="secondary"):
         st.session_state.logged_out = True
+        st.session_state["_clear_auth_cookie"] = True
         st.session_state.token = None
         st.session_state.user_info = None
         st.session_state.is_onboarded = False
+        try:
+            st.query_params.clear()
+        except Exception:
+            pass
         st.session_state.analysis_results = None
         st.session_state.onboard_yaml = None
         st.session_state.onboard_meta = None
@@ -2624,7 +2746,8 @@ def render_main_dashboard():
                                 "experience_years": meta.get("experience_years", 3.0),
                                 "verified_skills": skills_list,
                                 "profile_yaml": revised_yaml if 'revised_yaml' in locals() else st.session_state.onboard_yaml,
-                                "api_key": st.session_state.get("gemini_api_key", "")
+                                "api_key": st.session_state.get("gemini_api_key", ""),
+                                "source_filename": meta.get("filename") or st.session_state.get("last_uploaded_doc_name") or "Uploaded Profile Document",
                             }
                             r_save = requests.post(f"{active_api}/api/profile/save", json=payload, headers=get_auth_headers(), timeout=10)
                             if r_save.status_code == 200:
@@ -2757,7 +2880,7 @@ def render_main_dashboard():
             if selected_chan != "All Channels":
                 chan_comps = set(
                     j.get("company_name", "") for j in st.session_state.daily_jobs
-                    if (j.get("source_channel") or CompanyService.get_channel_from_url(j.get("url", ""))) == selected_chan
+                    if _normalize_source_channel(j.get("source_channel"), j.get("url", "")) == selected_chan
                 )
                 available_comps = [c for c in available_comps if c in chan_comps] or available_comps
 
@@ -2858,7 +2981,7 @@ def render_main_dashboard():
             filtered_pool = [
                 c for c in filtered_pool
                 if any(
-                    (j.get("source_channel") or CompanyService.get_channel_from_url(j.get("url", ""))) == f_ac_chan
+                    _normalize_source_channel(j.get("source_channel"), j.get("url", "")) == f_ac_chan
                     for j in st.session_state.daily_jobs if j.get("company_name") == c
                 )
             ]
@@ -3006,11 +3129,21 @@ def render_main_dashboard():
     # TAB 2: RESULTS & RECOMMENDATIONS (Non-Blocking Live Streaming Tables)
     # -------------------------------------------------------------------------
     elif "Results & Recommendations" in selected_menu:
-        # Check live background state or auto-start non-blocking analysis if empty
+        # Load cached daily evaluation first; run at most once per 24h unless Re-evaluate is clicked
         if not st.session_state.analysis_results and not st.session_state.get("bg_analysis_running"):
-            _poll_background_analysis_once()
-            if not st.session_state.analysis_results and not st.session_state.get("bg_analysis_running"):
-                _start_background_analysis_job({"selected_group": "All"}, navigate_to_results=False)
+            cache_info = _load_cached_analysis_state(include_results=True)
+            if (
+                not st.session_state.analysis_results
+                and not st.session_state.get("bg_analysis_running")
+                and not cache_info.get("evaluated_today")
+            ):
+                _start_background_analysis_job({"selected_group": "All"}, navigate_to_results=False, force=False)
+        elif (
+            st.session_state.analysis_results
+            and not st.session_state.get("bg_analysis_running")
+            and (time.time() - float(st.session_state.get("analysis_cache_checked_at") or 0)) > 30
+        ):
+            _load_cached_analysis_state(include_results=False)
 
         live_interval = 2.5 if st.session_state.get("bg_analysis_running") else None
 
@@ -3072,8 +3205,13 @@ def render_main_dashboard():
                 """, unsafe_allow_html=True)
             with hdr_c2:
                 if st.button("Re-evaluate Profile", use_container_width=True, type="primary"):
-                    if _start_background_analysis_job({"selected_group": "All"}, navigate_to_results=False):
+                    if _start_background_analysis_job({"selected_group": "All"}, navigate_to_results=False, force=True):
                         st.rerun()
+
+            cache_meta = st.session_state.get("analysis_cache_meta") or {}
+            if not is_running and cache_meta.get("new_jobs_available") and int(cache_meta.get("new_jobs_count", 0) or 0) > 0:
+                new_cnt = int(cache_meta.get("new_jobs_count", 0))
+                st.info(f"Re-evaluate: {new_cnt} new synced job(s) are available since your last evaluation. Click 'Re-evaluate Profile' to evaluate the newly added jobs.")
 
             # Metric Bar
             m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -3121,9 +3259,9 @@ def render_main_dashboard():
                 """)
 
             # Channel Distribution Summary Pill
-            career_cnt = sum(1 for i in res.get("all_results", []) if (i.get("source_channel") or CompanyService.get_channel_from_url(i.get("job_apply_url", ""))) == "Career Page")
-            li_cnt = sum(1 for i in res.get("all_results", []) if (i.get("source_channel") or CompanyService.get_channel_from_url(i.get("job_apply_url", ""))) == "LinkedIn")
-            nk_cnt = sum(1 for i in res.get("all_results", []) if (i.get("source_channel") or CompanyService.get_channel_from_url(i.get("job_apply_url", ""))) == "Naukri")
+            career_cnt = sum(1 for i in res.get("all_results", []) if _normalize_source_channel(i.get("source_channel"), i.get("job_apply_url", "")) == "Career Page")
+            li_cnt = sum(1 for i in res.get("all_results", []) if _normalize_source_channel(i.get("source_channel"), i.get("job_apply_url", "")) == "LinkedIn")
+            nk_cnt = sum(1 for i in res.get("all_results", []) if _normalize_source_channel(i.get("source_channel"), i.get("job_apply_url", "")) == "Naukri")
 
             channel_summary_html = f"""
             <div style="background: #181D2A; border: 1px solid #282D3D; border-radius: 4px; padding: 7px 14px; margin: 10px 0 16px 0; display: flex; align-items: center; justify-content: space-between;">
@@ -3186,7 +3324,7 @@ def render_main_dashboard():
                 # Filter pdf_pool by channel
                 pdf_final_items = [
                     item for item in pdf_pool
-                    if (item.get("source_channel") or CompanyService.get_channel_from_url(item.get("job_apply_url", ""))) in pdf_selected_chans
+                    if _normalize_source_channel(item.get("source_channel"), item.get("job_apply_url", "")) in pdf_selected_chans
                 ]
 
                 # Candidate info for header
@@ -3267,7 +3405,7 @@ def render_main_dashboard():
                     q_t = res_f_title.strip().lower()
                     out = [i for i in out if q_t in (i.get("title") or "").lower()]
                 if res_f_chan != "All":
-                    out = [i for i in out if (i.get("source_channel") or CompanyService.get_channel_from_url(i.get("job_apply_url", ""))) == res_f_chan]
+                    out = [i for i in out if _normalize_source_channel(i.get("source_channel"), i.get("job_apply_url", "")) == res_f_chan]
                 if res_f_sec != "All":
                     out = [i for i in out if i.get("company_group") == res_f_sec]
                 if res_f_mode != "All":
@@ -3381,19 +3519,74 @@ def render_main_dashboard():
     # -------------------------------------------------------------------------
     elif "Settings & Re-upload" in selected_menu:
         st.markdown("<div style='font-weight: 500; font-size: 14px; margin-bottom: 4px;'>1. Cloud AI Provider & API Key Configuration</div>", unsafe_allow_html=True)
-        st.caption("Configure Google Gemini or Groq to power deep role discovery, profile tailoring, and match reasoning. Keys are validated live against the provider.")
+        st.caption("Configure Google Gemini or Groq to power deep role discovery, profile tailoring, and match reasoning. Saved keys are always hidden & masked.")
 
+        saved_key_info: Dict[str, Any] = {}
+        try:
+            r_kstat = requests.get(f"{API_BASE}/api/user/api-key", headers=get_auth_headers(), timeout=8)
+            if r_kstat.status_code == 200:
+                saved_key_info = r_kstat.json()
+        except Exception:
+            pass
+
+        has_saved_key = bool(saved_key_info.get("has_api_key"))
+        saved_prov = saved_key_info.get("provider", "Built-in Deterministic Engine")
+        saved_masked = saved_key_info.get("masked_api_key", "")
+        saved_ep = saved_key_info.get("llm_endpoint", "")
+
+        if has_saved_key:
+            render_html(f"""
+            <div style="background:#141B29;border:1px solid #253047;border-left:4px solid #81C995;border-radius:6px;padding:10px 14px;margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                    <div style="font-size:12.5px;color:#E8EAED;">
+                        <span class="status-pill-green" style="margin-right:8px;">API Key Configured</span>
+                        Provider: <b style="color:#8AB4F8;">{html.escape(str(saved_prov))}</b> &nbsp;|&nbsp;
+                        Key: <code style="background:#0F141F;color:#81C995;padding:2px 6px;border-radius:4px;">{html.escape(str(saved_masked))}</code>
+                    </div>
+                    <div style="font-size:11px;color:#9AA0A6;">{html.escape(str(saved_ep))}</div>
+                </div>
+            </div>
+            """)
+        else:
+            render_html("""
+            <div style="background:#141B29;border:1px solid #253047;border-left:4px solid #FDD663;border-radius:6px;padding:9px 14px;margin-bottom:12px;font-size:12px;color:#BDC1C6;">
+                No cloud API key saved in your account — currently using the Built-in Deterministic Engine.
+            </div>
+            """)
+
+        default_prov_idx = 1 if saved_prov == "Groq" else 0
         prov_col, key_col, end_col = st.columns([1.2, 2.2, 1.8])
         with prov_col:
-            set_provider = st.selectbox("Cloud AI Provider", ["Google Gemini", "Groq"], index=0, key="settings_prov_select")
+            set_provider = st.selectbox("Cloud AI Provider", ["Google Gemini", "Groq"], index=default_prov_idx, key="settings_prov_select")
         with key_col:
-            def_key_ph = "Enter Gemini API key (any format)" if set_provider == "Google Gemini" else "gsk_... or enter Groq API key"
-            g_key = st.text_input(f"{set_provider} API Key", type="password", placeholder=def_key_ph, key="settings_key_input")
+            if has_saved_key:
+                def_key_ph = f"Already configured ({saved_masked}) — enter new key only to replace"
+            else:
+                def_key_ph = "Enter Gemini API key (any format)" if set_provider == "Google Gemini" else "gsk_... or enter Groq API key"
+            g_key = st.text_input(f"{set_provider} API Key (Hidden)", type="password", value="", placeholder=def_key_ph, key="settings_key_input")
         with end_col:
             def_endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/" if set_provider == "Google Gemini" else "https://api.groq.com/openai/v1"
             endpoint = st.text_input("Endpoint URL", value=def_endpoint, key="settings_endpoint_input")
 
-        if st.button("Test & Save API Configuration", type="primary"):
+        btn_k1, btn_k2 = st.columns([1.5, 1.0])
+        with btn_k1:
+            save_key_clicked = st.button("Test & Save New API Key" if has_saved_key else "Test & Save API Configuration", type="primary", use_container_width=True)
+        with btn_k2:
+            clear_key_clicked = st.button("Clear Saved API Key", type="secondary", use_container_width=True, disabled=(not has_saved_key))
+
+        if clear_key_clicked and has_saved_key:
+            try:
+                r_del = requests.delete(f"{API_BASE}/api/user/api-key", headers=get_auth_headers(), timeout=8)
+                if r_del.status_code == 200:
+                    st.session_state.pop("gemini_api_key", None)
+                    st.session_state.pop("user_api_key", None)
+                    st.session_state["gemini_key_validated"] = False
+                    st.success("Saved API key removed.")
+                    st.rerun()
+            except Exception as ex:
+                st.error(f"Could not clear API key: {ex}")
+
+        if save_key_clicked:
             if g_key and g_key.strip():
                 with st.spinner(f"Testing key live with {set_provider}..."):
                     is_valid, v_msg = _validate_llm_key_live(set_provider, g_key.strip())
@@ -3410,22 +3603,57 @@ def render_main_dashboard():
                                 st.session_state.gemini_key_validated = True
                                 st.session_state.llm_endpoint = endpoint
                                 st.session_state.llm_provider = set_provider
+                                st.session_state.pop("settings_key_input", None)
                                 st.success(f"{v_msg} Saved successfully in PostgreSQL!")
+                                st.rerun()
                             else:
                                 st.error(f"Error saving to database: {r.text}")
                         except Exception as e:
                             st.error(f"Error: {e}")
                     else:
                         st.error(f"Validation failed: {v_msg}")
+            elif has_saved_key:
+                st.info(f"Keeping existing configured {saved_prov} API key ({saved_masked}).")
             else:
                 st.info("Using built-in deterministic extraction engine.")
 
         st.markdown("<hr style='border-color: #282D3B; margin: 20px 0;'>", unsafe_allow_html=True)
 
-        st.markdown("<div style='font-weight: 500; font-size: 14px; margin-bottom: 4px;'>2. Re-upload Base Document & Recompile YAML</div>", unsafe_allow_html=True)
-        st.caption("Upload a new PDF, DOCX, or TXT file to recompile your candidate YAML ground truth.")
+        st.markdown("<div style='font-weight: 500; font-size: 14px; margin-bottom: 4px;'>2. Base Candidate Document & YAML Profile Ground Truth</div>", unsafe_allow_html=True)
+        st.caption("View your active uploaded document status below, or upload a new PDF, DOCX, MD, or TXT file to replace and recompile.")
 
-        new_doc = st.file_uploader("Choose Base Document", type=["pdf", "docx", "txt", "md", "yaml", "yml"], key="reupload_doc_uploader")
+        existing_prof: Dict[str, Any] = {}
+        try:
+            r_curp = requests.get(f"{API_BASE}/api/profile", headers=get_auth_headers(), timeout=8)
+            if r_curp.status_code == 200:
+                existing_prof = r_curp.json()
+        except Exception:
+            pass
+
+        if existing_prof:
+            src_name = html.escape(str(existing_prof.get("source_filename") or "Onboarded Profile Document"))
+            cand_n = html.escape(str(existing_prof.get("candidate_name") or "Candidate"))
+            cand_r = html.escape(str(existing_prof.get("professional_title") or "Engineer"))
+            cand_exp_v = existing_prof.get("experience_years", 3.0)
+            sk_cnt = len(existing_prof.get("verified_skills") or [])
+            upd_raw = str(existing_prof.get("updated_at") or "")[:19].replace("T", " ")
+            upd_badge = f" &nbsp;|&nbsp; Updated: <b>{html.escape(upd_raw)} UTC</b>" if upd_raw else ""
+            render_html(f"""
+            <div style="background:#141B29;border:1px solid #253047;border-left:4px solid #8AB4F8;border-radius:6px;padding:10px 14px;margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                    <div style="font-size:12.5px;color:#E8EAED;">
+                        <span class="status-pill-green" style="margin-right:8px;">Document Already Uploaded</span>
+                        <b>{cand_n}</b> ({cand_r} · {cand_exp_v} yrs) &nbsp;|&nbsp;
+                        Source: <b style="color:#8AB4F8;">{src_name}</b> &nbsp;|&nbsp;
+                        Skills Indexed: <b>{sk_cnt}</b>{upd_badge}
+                    </div>
+                </div>
+            </div>
+            """)
+            with st.expander("Preview Currently Stored Profile YAML", expanded=False):
+                st.code(existing_prof.get("profile_yaml", ""), language="yaml")
+
+        new_doc = st.file_uploader("Upload Replacement Document (PDF / DOCX / TXT / MD / YAML)", type=["pdf", "docx", "txt", "md", "yaml", "yml"], key="reupload_doc_uploader")
         if new_doc:
             if st.session_state.get("last_reuploaded_doc_name") != new_doc.name:
                 st.session_state.reupload_yaml = None
@@ -3501,7 +3729,8 @@ def render_main_dashboard():
                         "professional_title": meta["professional_title"],
                         "experience_years": meta["experience_years"],
                         "verified_skills": meta["verified_skills"],
-                        "profile_yaml": revised_yaml if 'revised_yaml' in locals() else st.session_state.reupload_yaml
+                        "profile_yaml": revised_yaml if 'revised_yaml' in locals() else st.session_state.reupload_yaml,
+                        "source_filename": meta.get("filename") or st.session_state.get("last_reuploaded_doc_name") or "Re-uploaded Profile Document",
                     }
                     r = requests.post(f"{active_api}/api/profile/save", json=payload, headers=get_auth_headers(), timeout=10)
                     if r.status_code == 200:
@@ -3737,6 +3966,7 @@ def _run_manual_ats_rework_items(feedback_items: List[Dict[str, Any]], parsed_jd
                 "company_name": parsed_jd.get("company_name", ""),
                 "feedback_items": feedback_items,
                 "api_key": st.session_state.get("user_gemini_key"),
+                "parsed_jd_override": parsed_jd,
             }
             r_rw = requests.post(
                 f"{API_BASE}/api/ats/rework-stream",
@@ -3781,6 +4011,12 @@ def _run_manual_ats_rework_items(feedback_items: List[Dict[str, Any]], parsed_jd
                 st.session_state["manual_ats_resolved_ids"] = list(resolved)
 
                 history = list(st.session_state.get("manual_ats_score_history") or [])
+                if len(history) == 1 and rework_res.get("score_before") is not None:
+                    sb = float(rework_res["score_before"])
+                    if abs(float(history[0].get("score", sb)) - sb) > 0.05:
+                        history[0]["score_before"] = sb
+                        history[0]["score"] = sb
+                        st.session_state["manual_ats_baseline_score"] = sb
                 history.append({
                     "step": len(history),
                     "label": action_label,
@@ -4246,6 +4482,45 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
     """)
 
     # -------------------------------------------------------------------------
+    # WHAT IS ALREADY PRESENT & VERIFIED IN CANDIDATE DOCUMENT
+    # -------------------------------------------------------------------------
+    already_p = report.get("already_present") or {}
+    already_kws = already_p.get("matched_must_haves") or report.get("matched_keywords") or []
+    already_pref = already_p.get("matched_preferred") or []
+    already_secs = already_p.get("sections_detected") or (report.get("parseability_report") or {}).get("sections_found") or []
+    already_contacts = already_p.get("contact_detected") or []
+    already_bullets = already_p.get("strong_bullets") or []
+
+    kw_present_pills = " ".join(
+        f"<span class='chip-green'>{html.escape(str(k))}</span>" for k in (already_kws + [p for p in already_pref if p not in already_kws])[:20]
+    ) or "<span style='color:#9AA0A6;font-size:11.5px;'>Run keyword extraction to view verified terms.</span>"
+    sec_present_txt = ", ".join(html.escape(str(s)) for s in already_secs) or "Standard sections detected"
+    contact_present_txt = ", ".join(html.escape(str(c)) for c in already_contacts) or "Header parsed"
+    bullets_present_html = "".join(
+        f"<div style='font-size:11.5px;color:#D2E3FC;background:#0F141F;border:1px solid #22304A;border-radius:4px;padding:5px 9px;margin-top:4px;'>"
+        f"<span style='color:#81C995;font-weight:600;'>[{html.escape(str(b.get('section', 'Experience')))}]</span> {html.escape(str(b.get('text', ''))[:190])}</div>"
+        for b in already_bullets[:4]
+    ) or "<div style='font-size:11.5px;color:#9AA0A6;'>Detected bullets are ready for STAR metric upgrades below.</div>"
+
+    render_html(f"""
+    <div style="background:#111927;border:1px solid #253B34;border-left:4px solid #81C995;border-radius:8px;padding:12px 15px;margin-bottom:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+            <div style="font-size:13px;font-weight:600;color:#81C995;">Verified Strengths: What Already Exists in Your Document</div>
+            <div style="font-size:11px;color:#9AA0A6;">Tailoring here edits only this session draft · Base uploaded document stays 100% untouched</div>
+        </div>
+        <div style="font-size:11.5px;color:#BDC1C6;margin-bottom:6px;">
+            <b>Parsed Structure:</b> {sec_present_txt} &nbsp;|&nbsp;
+            <b>Contacts:</b> {contact_present_txt} &nbsp;|&nbsp;
+            <b>Verified Experience:</b> {float(report.get('candidate_exp_years', 0)):.1f} yrs (Req: {html.escape(str(parsed_jd.get('experience_asked', 'N/A')))})
+        </div>
+        <div style="font-size:11.5px;color:#9AA0A6;margin-bottom:4px;"><b>Matched Skills Already Present ({len(report.get('matched_keywords', []))}):</b></div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">{kw_present_pills}</div>
+        <div style="font-size:11.5px;color:#9AA0A6;"><b>High-Signal Achievements Already in Document (Preserved):</b></div>
+        {bullets_present_html}
+    </div>
+    """)
+
+    # -------------------------------------------------------------------------
     # INTERACTIVE FINDINGS & USER FEEDBACK STUDIO
     # -------------------------------------------------------------------------
     all_findings = report.get("findings") or []
@@ -4257,8 +4532,8 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
     unwanted_list = [f for f in open_findings if f.get("category") == "unwanted"]
     improve_list = [f for f in open_findings if f.get("category") == "improvable"]
 
-    st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #8AB4F8; margin: 8px 0 4px 0;'>Interactive ATS Line-by-Line Diagnostic & Feedback Studio</div>", unsafe_allow_html=True)
-    st.caption("Review Missing Pieces, Unwanted Fluff, and Improvable Lines below. Enter your factual feedback for each item and rework step-by-step to watch your ATS score climb.")
+    st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #8AB4F8; margin: 8px 0 4px 0;'>Interactive ATS Diagnostic & Score-Boosting Action Studio</div>", unsafe_allow_html=True)
+    st.caption("Every action below is Score-Guarded (never reduces your ATS score and never modifies your base uploaded document). Click a prompt action to send it straight to the Chat Coach, or apply quick wins directly.")
 
     batch_c1, batch_c2, batch_c3 = st.columns([1.4, 1.4, 1.2])
     with batch_c1:
@@ -4272,14 +4547,19 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
     with batch_c2:
         auto_clean_candidates = [
             f for f in open_findings
-            if f.get("category") == "unwanted" or str(f.get("id", "")).startswith(("imp-frame", "imp-verb", "imp-repverb"))
+            if (
+                f.get("category") == "unwanted"
+                and str(f.get("suggested_default", "")).strip().lower() not in {"", "remove", "delete", "drop"}
+            )
+            or str(f.get("id", "")).startswith(("imp-frame", "imp-verb", "imp-repverb"))
         ]
         auto_clean_btn = st.button(
-            f"Auto-Clean Safe Fluff, Verbs & Synonyms ({len(auto_clean_candidates)})",
+            f"Apply Score-Boosting Quick Wins ({len(auto_clean_candidates)})",
             type="secondary",
             use_container_width=True,
             key=f"auto_clean_ats_{m_jid}",
             disabled=(len(auto_clean_candidates) == 0),
+            help="Safely applies phrasing, verb upgrades, and exact JD synonym alignments with strict score-non-regression protection."
         )
     with batch_c3:
         if skipped_ids and st.button(f"Restore {len(skipped_ids)} Skipped Item(s)", use_container_width=True, key=f"restore_skip_{m_jid}"):
@@ -4296,10 +4576,10 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
                 "title": f.get("title", ""),
                 "excerpt": f.get("excerpt", ""),
                 "question_for_user": f.get("question_for_user", ""),
-                "user_feedback": f.get("suggested_default") or "Apply safe cleanup without fabrication",
-                "action": "remove" if str(f.get("suggested_default", "")).lower() == "remove" else "apply",
+                "user_feedback": f.get("suggested_default") or "Apply score-safe phrasing upgrade without removing keywords",
+                "action": "apply",
             })
-        _run_manual_ats_rework_items(batch_safe, parsed_jd, action_label="Safe Fluff & Synonym Cleanup")
+        _run_manual_ats_rework_items(batch_safe, parsed_jd, action_label="Score-Boosting Quick Wins")
 
     if apply_filled_btn and open_findings:
         collected_batch = []
@@ -4324,7 +4604,7 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
         if collected_batch:
             _run_manual_ats_rework_items(collected_batch, parsed_jd, action_label=f"Batch Rework ({len(collected_batch)} items)")
         else:
-            st.warning("Type your factual feedback or confirm suggestions in at least one finding box below before clicking Batch Apply.")
+            st.warning("Type your factual feedback or click one of the Chat Prompt actions below.")
 
     def _render_findings_list(items: List[Dict[str, Any]], empty_msg: str, primary_verb: str):
         if not items:
@@ -4356,6 +4636,33 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
             </div>
             """)
 
+            # Clickable Prompt-to-Chat actions (Rephrase highlighting X & Y OR Ask User for Production STAR Story)
+            cp_c1, cp_c2 = st.columns(2)
+            with cp_c1:
+                if st.button(
+                    "Rephrase Highlighting JD Focus -> Chat",
+                    key=f"chat_rephrase_{m_jid}_{fid}",
+                    use_container_width=True,
+                    help="Prompts Live Pro ATS Chat to rephrase your existing sentence/line highlighting target JD concepts without decreasing ATS score or altering base document."
+                ):
+                    st.session_state["pending_manual_ats_chat_prompt"] = (
+                        item.get("rephrase_prompt")
+                        or f"Rephrase this line highlighting target JD keywords cleanly while strictly preserving all facts & score: {item.get('excerpt', '')}"
+                    )
+                    st.rerun()
+            with cp_c2:
+                if st.button(
+                    "Share Production Issue -> Build STAR Point in Chat",
+                    key=f"chat_star_{m_jid}_{fid}",
+                    use_container_width=True,
+                    help="Asks Chat to interview you about the real production issue, system you owned, and measurable outcome to frame a new STAR bullet."
+                ):
+                    st.session_state["pending_manual_ats_chat_prompt"] = (
+                        item.get("star_gather_prompt")
+                        or f"Interview me before editing for '{item.get('title', 'this item')}': ask me what production issue occurred, what system I owned, and what outcome I achieved to build a STAR bullet."
+                    )
+                    st.rerun()
+
             fb_col, act_col1, act_col2 = st.columns([3.0, 0.9, 0.55])
             w_key = f"fb_input_{m_jid}_{fid}"
             with fb_col:
@@ -4367,13 +4674,12 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
                     label_visibility="collapsed",
                 )
             with act_col1:
-                btn_lbl = "Remove & Re-Score" if item.get("category") == "unwanted" and str(user_fb_val).strip().lower() in {"remove", "delete", "drop"} else primary_verb
-                if st.button(btn_lbl, key=f"apply_{m_jid}_{fid}", type="primary", use_container_width=True):
+                if st.button(primary_verb, key=f"apply_{m_jid}_{fid}", type="primary", use_container_width=True):
                     clean_fb = (user_fb_val or "").strip()
                     if item.get("category") == "missing_piece" and not clean_fb:
-                        st.warning("Please enter where you used this skill/requirement (or click Skip so we never fabricate).")
+                        st.warning("Enter real context above or click one of the Chat Prompt buttons to interview & build a STAR bullet.")
                     else:
-                        chosen_fb = clean_fb or item.get("suggested_default") or "Apply targeted improvement"
+                        chosen_fb = clean_fb or item.get("suggested_default") or "Apply score-safe improvement"
                         _run_manual_ats_rework_items(
                             [{
                                 "id": fid,
@@ -4383,7 +4689,7 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
                                 "excerpt": item.get("excerpt", ""),
                                 "question_for_user": item.get("question_for_user", ""),
                                 "user_feedback": chosen_fb,
-                                "action": "remove" if chosen_fb.lower() in {"remove", "delete", "drop"} else "apply",
+                                "action": "apply",
                             }],
                             parsed_jd,
                             action_label=f"Rework: {item.get('title', 'ATS Fix')[:38]}",
@@ -4466,14 +4772,14 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
 
     with chat_col:
         st.markdown("<div style='font-size: 13.5px; font-weight: 600; color: #81C995; margin-bottom: 4px;'>Live Pro ATS Interactive Chat & Document Tailor</div>", unsafe_allow_html=True)
-        st.caption("Ask about any perspective (Recruiter view, Hiring Manager risks, bullet rewrites), or instruct edits to update your document before saving.")
+        st.caption("Edits only tailor this session's working draft (base uploaded document stays untouched) and are Score-Guarded against ATS drops.")
 
         qb1, qb2 = st.columns(2)
         with qb1:
-            p_btn_why = st.button("Explain Score & All Risks", key=f"m_ats_why_{m_jid}", use_container_width=True)
+            p_btn_why = st.button("Explain Score & Already Present Strengths", key=f"m_ats_why_{m_jid}", use_container_width=True)
             p_btn_syn = st.button("Apply Framing Synonyms", key=f"m_ats_syn_{m_jid}", use_container_width=True)
         with qb2:
-            p_btn_miss = st.button("Fix Missing Must-Haves Safely", key=f"m_ats_miss_{m_jid}", use_container_width=True)
+            p_btn_miss = st.button("Share Production Story -> STAR Bullet", key=f"m_ats_miss_{m_jid}", use_container_width=True)
             p_btn_star = st.button("Strengthen Summary & Bullets", key=f"m_ats_star_{m_jid}", use_container_width=True)
 
         m_chat_key = f"manual_ats_chat_{m_jid}"
@@ -4491,18 +4797,23 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
             key=f"m_ats_chat_in_{m_jid}"
         )
 
+        queued_chat_prompt = st.session_state.pop("pending_manual_ats_chat_prompt", None)
+
         quick_m_prompt = None
         if p_btn_why:
-            quick_m_prompt = f"Give me a complete recruiter and hiring manager breakdown of why I scored {score_val}%, all knockout risks, and exact priority fixes."
+            quick_m_prompt = f"Give me a complete recruiter and hiring manager breakdown of what is already verified in my document vs why I scored {score_val}%, and exact score-boosting fixes."
         elif p_btn_syn:
-            quick_m_prompt = "Apply framing synonyms to match the target JD terminology without fabricating any experience."
+            quick_m_prompt = "Apply framing synonyms to match the target JD terminology cleanly without decreasing ATS score or fabricating any experience."
         elif p_btn_miss:
-            miss_list_txt = ", ".join(report["missing_must_haves"][:5]) or "target requirements"
-            quick_m_prompt = f"Review my missing must-haves ({miss_list_txt}). Tell me which ones align with my real background and update my Core Technical Skills or summary carefully."
+            miss_list_txt = ", ".join(report["missing_must_haves"][:5]) or "target system ownership"
+            quick_m_prompt = (
+                f"Interview me before editing for ({miss_list_txt}): Ask me 3 quick questions about a production issue I resolved, "
+                f"what system/tools I owned, and the measurable outcome so we can frame a new STAR-pattern bullet into this tailored draft only."
+            )
         elif p_btn_star:
-            quick_m_prompt = f"Tune summary for {parsed_jd['company_name']} and strengthen my weakest experience bullets with stronger STAR action verbs and metrics."
+            quick_m_prompt = f"Tune summary for {parsed_jd['company_name']} and rephrase my weakest experience bullets highlighting target JD focus with stronger STAR verbs and preserved metrics."
 
-        active_m_prompt = user_m_prompt or quick_m_prompt
+        active_m_prompt = user_m_prompt or quick_m_prompt or queued_chat_prompt
         if active_m_prompt:
             st.session_state[m_chat_key].append({"role": "user", "content": active_m_prompt})
             with m_chat_box:
@@ -4533,23 +4844,82 @@ def render_manual_ats_pro_tab(user_email: str, user_name: str):
 
                     if "_pending_new_doc" in st.session_state:
                         updated_clean = clean_markdown_links(st.session_state.pop("_pending_new_doc"))
-                        st.session_state["manual_ats_doc_md"] = updated_clean
-                        st.session_state.pop("manual_ats_doc_editor", None)
-                        st.session_state[f"active_doc_md_{m_jid}"] = updated_clean
-                        st.session_state.pop("manual_ats_pdf_ready", None)
-                        _run_manual_ats_rework_items(
-                            [{
-                                "id": f"chat-edit-{int(time.time())}",
-                                "category": "improvable",
-                                "section": "Chat Tailor",
-                                "title": "Chat EditApplied",
-                                "excerpt": "",
-                                "user_feedback": "skip",
-                                "action": "skip",
-                            }],
-                            parsed_jd,
-                            action_label="AI Chat Tailor Re-Score",
-                        )
+                        # Verify score does not decrease before committing chat rewrite to working draft
+                        guard_ok = True
+                        chk_res = None
+                        try:
+                            r_chk = requests.post(
+                                f"{API_BASE}/api/ats/rework",
+                                json={
+                                    "candidate_markdown": updated_clean,
+                                    "jd_text": st.session_state.get("manual_ats_jd_text", ""),
+                                    "role_title": parsed_jd.get("title", ""),
+                                    "company_name": parsed_jd.get("company_name", ""),
+                                    "feedback_items": [{
+                                        "id": f"chat-edit-{int(time.time())}",
+                                        "category": "improvable",
+                                        "section": "Chat Tailor",
+                                        "title": "Chat Edit Score Check",
+                                        "excerpt": "",
+                                        "user_feedback": "skip",
+                                        "action": "skip",
+                                    }],
+                                    "api_key": st.session_state.get("user_gemini_key"),
+                                    "parsed_jd_override": parsed_jd,
+                                },
+                                headers=get_auth_headers(),
+                                timeout=30,
+                            )
+                            if r_chk.status_code == 200:
+                                chk_res = r_chk.json()
+                                new_s = float(chk_res.get("score_after", score_val))
+                                cur_s = float(score_val)
+                                new_kws = len((chk_res.get("report") or {}).get("matched_keywords") or [])
+                                cur_kws = len(report.get("matched_keywords") or [])
+                                if new_s < cur_s or new_kws < cur_kws:
+                                    guard_ok = False
+                                    warn_note = f"Score-Guard preserved your **{cur_s}%** tailored draft (the proposed rewrite would have dropped score to **{new_s}%**)."
+                                    st.warning(warn_note)
+                                    st.session_state[m_chat_key].append({"role": "assistant", "content": warn_note})
+                        except Exception:
+                            pass
+
+                        if guard_ok:
+                            st.session_state["manual_ats_doc_md"] = updated_clean
+                            st.session_state.pop("manual_ats_doc_editor", None)
+                            st.session_state[f"active_doc_md_{m_jid}"] = updated_clean
+                            st.session_state.pop("manual_ats_pdf_ready", None)
+                            if chk_res and chk_res.get("report"):
+                                new_s = float(chk_res.get("score_after", score_val))
+                                cur_s = float(score_val)
+                                delta_v = round(new_s - cur_s, 1)
+                                st.session_state["manual_ats_report"] = chk_res["report"]
+                                history = list(st.session_state.get("manual_ats_score_history") or [])
+                                history.append({
+                                    "step": len(history),
+                                    "label": "AI Chat Tailor Edit",
+                                    "score_before": cur_s,
+                                    "score": new_s,
+                                    "delta": delta_v,
+                                    "changes": ["Applied score-guarded improvement via Interactive Chat"],
+                                    "engine": "Live Pro ATS Chat",
+                                })
+                                st.session_state["manual_ats_score_history"] = history
+                                st.rerun()
+                            else:
+                                _run_manual_ats_rework_items(
+                                    [{
+                                        "id": f"chat-edit-{int(time.time())}",
+                                        "category": "improvable",
+                                        "section": "Chat Tailor",
+                                        "title": "Chat EditApplied",
+                                        "excerpt": "",
+                                        "user_feedback": "skip",
+                                        "action": "skip",
+                                    }],
+                                    parsed_jd,
+                                    action_label="AI Chat Tailor Re-Score",
+                                )
 
     # -------------------------------------------------------------------------
     # FINAL ATS SCORE & TAILORED DOCUMENT DOWNLOAD PANEL
@@ -5226,25 +5596,29 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
             ko_cards_html += "</div>"
 
         def _fmt_cat_findings(cat_key: str, cat_title: str, badge_col: str) -> str:
-            cat_items = [f for f in pro_findings if f.get("category") == cat_key][:4]
+            cat_items = [f for f in pro_findings if f.get("category") == cat_key]
             if not cat_items:
                 return ""
             rows_h = ""
             for fi in cat_items:
-                ex_txt = html.escape(str(fi.get("excerpt") or "")[:120])
-                excerpt_block = f"<div style='font-family:monospace;font-size:10px;color:#93C5FD;margin-top:2px;'>{ex_txt}</div>" if ex_txt else ""
+                ex_txt = html.escape(str(fi.get("excerpt") or "")[:160])
+                excerpt_block = f"<div style='font-family:monospace;font-size:10.5px;color:#93C5FD;margin-top:2px;'>{ex_txt}</div>" if ex_txt else ""
+                gain_txt = html.escape(str(fi.get("estimated_gain") or ""))
+                gain_badge = f"<span style='color:#81C995;font-size:10px;margin-left:6px;'>({gain_txt})</span>" if gain_txt else ""
+                reason_txt = html.escape(str(fi.get("reason") or ""))
+                reason_block = f"<div style='color:#9AA0A6;font-size:10.5px;'>{reason_txt}</div>" if reason_txt else ""
                 rows_h += (
-                    f"<div style='padding:4px 0;border-bottom:1px dashed #243047;font-size:11px;line-height:1.4;'>"
+                    f"<div style='padding:6px 0;border-bottom:1px dashed #243047;font-size:11px;line-height:1.45;'>"
                     f"<b style='color:{badge_col};'>[{html.escape(str(fi.get('severity', 'High')))}]</b> "
                     f"<b style='color:#E8EAED;'>{html.escape(str(fi.get('title', '')))}</b> "
-                    f"<span style='color:#9AA0A6;'>({html.escape(str(fi.get('section', '')))})</span>"
-                    f"{excerpt_block}"
-                    f"<div style='color:#81C995;font-size:10.5px;'>Fix: {html.escape(str(fi.get('recommendation', '')))}</div>"
+                    f"<span style='color:#9AA0A6;'>({html.escape(str(fi.get('section', '')))})</span>{gain_badge}"
+                    f"{excerpt_block}{reason_block}"
+                    f"<div style='color:#81C995;font-size:10.5px;margin-top:2px;'>Fix: {html.escape(str(fi.get('recommendation', '')))}</div>"
                     f"</div>"
                 )
             return (
-                f"<div style='background:#121826;border:1px solid #243047;border-radius:5px;padding:7px 10px;margin-top:6px;'>"
-                f"<div style='font-size:10.5px;font-weight:700;color:{badge_col};text-transform:uppercase;margin-bottom:3px;'>{cat_title} ({len([f for f in pro_findings if f.get('category') == cat_key])})</div>"
+                f"<div style='background:#121826;border:1px solid #243047;border-radius:5px;padding:8px 12px;margin-top:8px;'>"
+                f"<div style='font-size:11px;font-weight:700;color:{badge_col};text-transform:uppercase;margin-bottom:4px;'>{cat_title} ({len(cat_items)})</div>"
                 f"{rows_h}</div>"
             )
 
@@ -5252,7 +5626,27 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
             _fmt_cat_findings("missing_piece", "Missing Pieces", "#F28B82")
             + _fmt_cat_findings("unwanted", "Unwanted / Fluff", "#FDD663")
             + _fmt_cat_findings("improvable", "Parts That Can Be Improved", "#8AB4F8")
-        )
+        ) or "<div style='color:#81C995;font-size:11.5px;padding:6px 0;'>Zero unresolved ATS findings detected for this role.</div>"
+
+        # Render Deeper Analysis markdown cleanly into HTML paragraphs/headings/lists
+        raw_pro_md = str(pro_rep.get("ai_pro_review_markdown") or "").strip()
+        deeper_html_lines: List[str] = []
+        if raw_pro_md:
+            for r_ln in raw_pro_md.splitlines():
+                s_ln = r_ln.strip()
+                if not s_ln:
+                    continue
+                if s_ln.startswith("### "):
+                    deeper_html_lines.append(f"<div style='font-size:12px;font-weight:700;color:#8AB4F8;margin-top:8px;margin-bottom:3px;'>{html.escape(s_ln[4:].strip())}</div>")
+                elif s_ln.startswith("- "):
+                    clean_li = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", html.escape(s_ln[2:].strip()))
+                    clean_li = re.sub(r"`([^`]+)`", r"<code>\1</code>", clean_li)
+                    deeper_html_lines.append(f"<div style='font-size:11.5px;color:#CBD5E1;margin-left:10px;line-height:1.45;'>• {clean_li}</div>")
+                else:
+                    clean_p = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", html.escape(s_ln))
+                    deeper_html_lines.append(f"<div style='font-size:11.5px;color:#CBD5E1;line-height:1.45;'>{clean_p}</div>")
+        deeper_narrative_html = "".join(deeper_html_lines)
+
         framing_html = ""
         if pro_framing:
             framing_html = "<div style='margin-top:6px;font-size:11px;color:#8AB4F8;'><b>Semantic Framing Wins:</b> " + ", ".join(
@@ -5264,6 +5658,7 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
         <div id="modal_{clean_jid}" class="jd-modal-overlay">
             <a href="#close" class="jd-modal-backdrop"></a>
             <div class="jd-modal-box">
+                <!-- 1. JOB DETAILS FIRST -->
                 <div class="jd-modal-header">
                     <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 14px;">
                         <div>
@@ -5289,11 +5684,24 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
                     <div class="jd-meta-item"><span class="jd-meta-label">Domain</span><span class="jd-meta-value">{item.get('job_domain', 'Engineering')}</span></div>
                 </div>
 
-                <!-- Enterprise Pro ATS Full Scorecard & Granular Findings Card -->
-                <div style="background: #182030; border: 1px solid #283D5E; border-radius: 6px; padding: 14px; margin-bottom: 14px;">
+                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                    <a href="{career_url}" target="_blank" class="btn-direct-apply" style="padding: 6px 14px; font-size: 12px;">Apply on Official Portal ↗</a>
+                    <a href="?nav=Manual+ATS+Pro+Analyzer&ats_job_id={q_ats_jid}" target="_self" class="btn-deep-tailor" style="padding: 6px 14px; font-size: 12px; background: #1E3A5F !important; border-color: #3B82F6 !important;">Open in Manual ATS Pro Studio ↗</a>
+                    <a href="?nav=Deep+Analysis+%26+Tailoring&job_id={job_id}" target="_self" class="btn-deep-tailor" style="padding: 6px 14px; font-size: 12px;">Deep Analyse & Tailor Profile ↗</a>
+                    <a href="{google_jobs_hub}" target="_blank" style="background: #202534; color: #81C995; border: 1px solid rgba(52, 168, 83, 0.3); border-radius: 4px; padding: 6px 14px; font-size: 12px; text-decoration: none;">All Company Positions ↗</a>
+                    <a href="#close" style="background: rgba(255,255,255,0.06); color: #9AA0A6; border: 1px solid #374151; border-radius: 4px; padding: 6px 14px; font-size: 12px; text-decoration: none; margin-left: auto;">Close Window</a>
+                </div>
+
+                <div class="jd-content-section">
+                    <div style="font-size: 12px; font-weight: 600; color: #9AA0A6; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.05em;">Complete Job Description (JD)</div>
+                    <div class="jd-raw-text">{safe_jd}</div>
+                </div>
+
+                <!-- 2. DEEPER ANALYSIS REPORT -->
+                <div style="background: #182030; border: 1px solid #283D5E; border-radius: 6px; padding: 14px;">
                     <div style="display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #25334E; padding-bottom: 8px; margin-bottom: 10px;">
                         <div>
-                            <span style="font-size: 12.5px; font-weight: 700; color: #FFFFFF;">Manual-Grade Pro ATS Evaluation Card</span>
+                            <span style="font-size: 13px; font-weight: 700; color: #FFFFFF;">Deeper Analysis Report</span>
                             <span style="font-size: 11px; color: {'#81C995' if knockout_passed else '#F28B82'}; margin-left: 8px;">
                                 Knockout Gate: <b>{'PASSED' if knockout_passed else 'DISQUALIFIED'}</b>
                             </span>
@@ -5305,7 +5713,6 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
                     {ko_cards_html}
                     {sec_strip_html}
 
-                    <!-- Must-Have vs Nice-to-Have Skills Breakdown -->
                     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 8px;">
                         <div>
                             <b style="color: #81C995; font-size: 11px; text-transform: uppercase;">Must-Have (Mandatory) Skills:</b>
@@ -5320,28 +5727,21 @@ def render_console_matches_table(title: str, subtitle: str, items: List[Dict[str
                     </div>
 
                     {framing_html}
-                    {findings_html}
+                    {f'<div style="background:#121826;border:1px solid #243047;border-radius:5px;padding:10px 12px;margin-top:10px;">{deeper_narrative_html}</div>' if deeper_narrative_html else ''}
+                </div>
 
-                    <!-- ATS Action Plan -->
-                    <div style="background: rgba(255,255,255,0.02); border: 1px solid #28354E; border-radius: 4px; padding: 8px 10px; margin-top: 8px;">
+                <!-- 3. ALL ATS FINDINGS & ACTION PLAN -->
+                <div style="background: #141A28; border: 1px solid #28354E; border-radius: 6px; padding: 14px;">
+                    <div style="font-size: 13px; font-weight: 700; color: #FFFFFF; border-bottom: 1px solid #25334E; padding-bottom: 6px; margin-bottom: 8px;">
+                        All ATS Findings ({len(pro_findings)} Detected) & Priority Fixes
+                    </div>
+                    {findings_html}
+                    <div style="background: rgba(255,255,255,0.02); border: 1px solid #28354E; border-radius: 4px; padding: 8px 10px; margin-top: 10px;">
                         <b style="color: #FDD663; font-size: 11px; text-transform: uppercase;">ATS Action Plan to Guarantee Shortlist:</b>
                         <ul style="margin: 4px 0 0 16px; padding: 0; color: #E8EAED; font-size: 11.5px; line-height: 1.5;">
-                            {''.join([f'<li>{html.escape(str(plan))}</li>' for plan in action_plan[:4]])}
+                            {''.join([f'<li>{html.escape(str(plan))}</li>' for plan in action_plan[:5]])}
                         </ul>
                     </div>
-                </div>
-
-                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                    <a href="{career_url}" target="_blank" class="btn-direct-apply" style="padding: 6px 14px; font-size: 12px;">Apply on Official Portal ↗</a>
-                    <a href="?nav=Manual+ATS+Pro+Analyzer&ats_job_id={q_ats_jid}" target="_self" class="btn-deep-tailor" style="padding: 6px 14px; font-size: 12px; background: #1E3A5F !important; border-color: #3B82F6 !important;">Open in Manual ATS Pro Studio ↗</a>
-                    <a href="?nav=Deep+Analysis+%26+Tailoring&job_id={job_id}" target="_self" class="btn-deep-tailor" style="padding: 6px 14px; font-size: 12px;">Deep Analyse & Tailor Profile ↗</a>
-                    <a href="{google_jobs_hub}" target="_blank" style="background: #202534; color: #81C995; border: 1px solid rgba(52, 168, 83, 0.3); border-radius: 4px; padding: 6px 14px; font-size: 12px; text-decoration: none;">All Company Positions ↗</a>
-                    <a href="#close" style="background: rgba(255,255,255,0.06); color: #9AA0A6; border: 1px solid #374151; border-radius: 4px; padding: 6px 14px; font-size: 12px; text-decoration: none; margin-left: auto;">Close Window</a>
-                </div>
-
-                <div class="jd-content-section">
-                    <div style="font-size: 12px; font-weight: 600; color: #9AA0A6; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.05em;">Complete Job Description (JD)</div>
-                    <div class="jd-raw-text">{safe_jd}</div>
                 </div>
             </div>
         </div>
@@ -5652,6 +6052,33 @@ def inject_instant_button_spinner():
 # Main Routing
 # -----------------------------------------------------------------------------
 def main():
+    if st.session_state.pop("_clear_auth_cookie", False):
+        _sync_browser_auth_cookie(None)
+
+    if not st.session_state.token and not st.session_state.get("logged_out"):
+        try:
+            import urllib.parse
+            raw_ck = st.context.cookies.get("jr_auth_token", "")
+            cookie_tok = urllib.parse.unquote(raw_ck).strip() if raw_ck else ""
+        except Exception:
+            cookie_tok = ""
+        if cookie_tok:
+            active_api = st.session_state.get("api_base_url", API_BASE).rstrip("/")
+            try:
+                r_sess = requests.get(
+                    f"{active_api}/api/auth/session",
+                    headers={"Authorization": f"Bearer {cookie_tok}"},
+                    timeout=10,
+                )
+                if r_sess.status_code == 200:
+                    s_data = r_sess.json()
+                    st.session_state.token = s_data["token"]
+                    st.session_state.user_info = s_data
+                    st.session_state.is_onboarded = s_data["is_onboarded"]
+                    st.session_state.logged_out = False
+            except Exception:
+                pass
+
     if not st.session_state.token:
         render_login()
     else:

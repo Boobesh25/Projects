@@ -112,11 +112,13 @@ class SaveProfileRequest(BaseModel):
     experience_years: float = 3.0
     verified_skills: List[str]
     api_key: Optional[str] = None
+    source_filename: Optional[str] = None
 
 class RunAnalysisRequest(BaseModel):
     selected_companies: Optional[List[str]] = None
     selected_group: Optional[str] = "All"
     selected_channel: Optional[str] = "All"
+    force: bool = False
 
 class AddCompanyRequest(BaseModel):
     company_name: str
@@ -204,6 +206,28 @@ async def dev_login(req: DevLoginRequest, session: AsyncSession = Depends(get_db
         email=user.email,
         display_name=user.display_name,
         token=token,
+        is_onboarded=has_profile
+    )
+
+
+@app.get("/api/auth/session", response_model=AuthResponse)
+async def get_auth_session(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """Restores active user session from a valid Bearer JWT without requiring re-login."""
+    token_str = credentials.credentials
+    payload = verify_access_token(token_str)
+    user_id = payload.get("sub")
+    user = await session.scalar(select(User).where(User.id == user_id))
+    if not user:
+        raise HTTPException(status_code=401, detail="User session no longer active.")
+    has_profile = (await session.scalar(select(CandidateProfile).where(CandidateProfile.user_id == user.id))) is not None
+    return AuthResponse(
+        user_id=user.id,
+        email=user.email,
+        display_name=user.display_name,
+        token=token_str,
         is_onboarded=has_profile
     )
 
@@ -295,6 +319,61 @@ async def revoke_authorized_user(
 # -----------------------------------------------------------------------------
 # Onboarding & Profile Endpoints
 # -----------------------------------------------------------------------------
+def _mask_secret_key(raw_key: Optional[str]) -> str:
+    """Returns a strict masked key preview without exposing raw credentials."""
+    clean = (raw_key or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= 8:
+        return "••••••••"
+    return f"{clean[:4]}••••••••{clean[-4:]}"
+
+
+def _resolve_provider_label(raw_key: Optional[str], endpoint: Optional[str]) -> str:
+    clean_k = (raw_key or "").strip()
+    ep_low = (endpoint or "").lower()
+    if not clean_k:
+        return "Built-in Deterministic Engine"
+    if clean_k.startswith("gsk_") or "groq" in ep_low:
+        return "Groq"
+    return "Google Gemini"
+
+
+@app.get("/api/user/api-key")
+async def get_user_api_key_status(
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """Returns whether user has an API key saved, the active provider, and a masked preview."""
+    user_id = user_payload["sub"]
+    user = await session.scalar(select(User).where(User.id == user_id))
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    raw_k = (user.api_key or "").strip()
+    return {
+        "has_api_key": bool(raw_k),
+        "provider": _resolve_provider_label(raw_k, user.llm_endpoint),
+        "masked_api_key": _mask_secret_key(raw_k),
+        "llm_endpoint": user.llm_endpoint or "https://generativelanguage.googleapis.com/v1beta/openai/",
+    }
+
+
+@app.delete("/api/user/api-key")
+async def clear_user_api_key(
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """Clears stored external API key so user falls back to built-in engine."""
+    user_id = user_payload["sub"]
+    user = await session.scalar(select(User).where(User.id == user_id))
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    user.api_key = None
+    await session.commit()
+    return {"message": "Saved API key cleared.", "has_api_key": False}
+
+
 @app.post("/api/user/api-key")
 async def set_user_api_key(
     req: ApiKeyRequest,
@@ -406,7 +485,8 @@ async def save_profile(
             professional_title=req.professional_title,
             experience_years=req.experience_years,
             verified_skills=req.verified_skills,
-            profile_yaml=req.profile_yaml
+            profile_yaml=req.profile_yaml,
+            source_filename=req.source_filename or "Uploaded Profile Document"
         )
         session.add(profile)
     else:
@@ -415,8 +495,12 @@ async def save_profile(
         profile.experience_years = req.experience_years
         profile.verified_skills = req.verified_skills
         profile.profile_yaml = req.profile_yaml
+        if req.source_filename:
+            profile.source_filename = req.source_filename
 
+    await session.execute(delete(AnalysisJobResult).where(AnalysisJobResult.user_id == user_id))
     await session.commit()
+    _invalidate_user_eval_cache(user_id)
     return {"message": "User onboarded successfully!", "is_onboarded": True}
 
 @app.post("/api/profile/reset")
@@ -428,7 +512,9 @@ async def reset_profile(
     user_id = user_payload["sub"]
     stmt = delete(CandidateProfile).where(CandidateProfile.user_id == user_id)
     await session.execute(stmt)
+    await session.execute(delete(AnalysisJobResult).where(AnalysisJobResult.user_id == user_id))
     await session.commit()
+    _invalidate_user_eval_cache(user_id)
     return {"message": "Profile reset. Ready for fresh onboarding.", "is_onboarded": False}
 
 @app.get("/api/profile")
@@ -444,12 +530,25 @@ async def get_my_profile(
     if not profile:
         raise HTTPException(status_code=404, detail="No profile found. Complete onboarding first.")
 
+    user = await session.scalar(select(User).where(User.id == user_id))
+    computed_exp = profile.experience_years
+    try:
+        from core.profile_optimizer import get_candidate_base_markdown
+        base_md = get_candidate_base_markdown(user.email if user else "", profile.profile_yaml)
+        exp_calc = DocumentProfileAnalyzer.compute_work_experience_years(base_md)
+        if exp_calc is not None:
+            computed_exp = exp_calc
+    except Exception:
+        pass
+
     return {
         "candidate_name": profile.candidate_name,
         "professional_title": profile.professional_title,
-        "experience_years": profile.experience_years,
+        "experience_years": computed_exp,
         "verified_skills": profile.verified_skills,
-        "profile_yaml": profile.profile_yaml
+        "profile_yaml": profile.profile_yaml,
+        "source_filename": profile.source_filename or "Onboarded Profile Document",
+        "updated_at": profile.updated_at.isoformat() if profile.updated_at else None
     }
 
 # -----------------------------------------------------------------------------
@@ -561,6 +660,78 @@ _BACKGROUND_ANALYSIS_STATE: Dict[str, Dict[str, Any]] = {}
 _BACKGROUND_ANALYSIS_TASKS: Dict[str, asyncio.Task] = {}
 
 
+def _eval_cache_path(user_id: str) -> str:
+    """Returns a persistent per-user cache file path isolated by DB backend."""
+    import hashlib
+    safe_uid = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(user_id))
+    db_tag = hashlib.sha1(os.getenv("DATABASE_URL", "default").encode("utf-8")).hexdigest()[:8]
+    cache_dir = os.path.join(_root_dir, "data", "analysis_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, f"{safe_uid}_{db_tag}.json")
+
+
+def _save_user_eval_cache(user_id: str, analysis_dict: Dict[str, Any], active_db_count: Optional[int] = None):
+    import json
+    now_dt = utc_now_naive()
+    all_res = analysis_dict.get("all_results") or []
+    eval_db_ids = [str(it["db_job_id"]) for it in all_res if it.get("db_job_id")]
+    payload = {
+        "evaluated_at": now_dt.isoformat(),
+        "evaluated_date": now_dt.date().isoformat(),
+        "evaluated_db_job_ids": eval_db_ids,
+        "active_jobs_at_eval": active_db_count if active_db_count is not None else len(eval_db_ids),
+        "results": analysis_dict,
+    }
+    try:
+        with open(_eval_cache_path(user_id), "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception:
+        pass
+
+
+def _load_user_eval_cache(user_id: str) -> Optional[Dict[str, Any]]:
+    import json
+    path = _eval_cache_path(user_id)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("results"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _invalidate_user_eval_cache(user_id: str):
+    path = _eval_cache_path(user_id)
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def _is_full_all_request(req: RunAnalysisRequest) -> bool:
+    return (
+        not req.selected_companies
+        and (req.selected_group or "All") == "All"
+        and (req.selected_channel or "All") == "All"
+    )
+
+
+def _is_evaluated_today(eval_iso: Optional[str]) -> bool:
+    if not eval_iso:
+        return False
+    try:
+        ev_dt = datetime.fromisoformat(str(eval_iso).replace("Z", ""))
+        age_sec = (utc_now_naive() - ev_dt).total_seconds()
+        return 0 <= age_sec < 86400
+    except Exception:
+        return False
+
+
 async def _load_user_analysis_context(user_id: str, session: AsyncSession) -> Dict[str, Any]:
     """Loads candidate profile, markdown document, API credentials, and detected domain for analysis."""
     stmt = select(CandidateProfile).where(CandidateProfile.user_id == user_id)
@@ -654,6 +825,9 @@ async def _execute_background_pro_analysis(
             cur["cross_domain_count"] = final_dict.get("cross_domain_count", 0)
             cur["divergent_count"] = final_dict.get("divergent_count", 0)
             cur["no_openings_count"] = final_dict.get("no_openings_count", 0)
+
+        if _is_full_all_request(req):
+            _save_user_eval_cache(user_id, final_dict)
     except asyncio.CancelledError:
         cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
         if cur and cur.get("task_id") == task_id:
@@ -667,6 +841,94 @@ async def _execute_background_pro_analysis(
             cur["stage"] = f"Analysis error: {ex}"
 
 
+@app.get("/api/analyze/cached")
+async def get_cached_analysis_and_freshness(
+    include_results: bool = Query(True),
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """
+    Returns today's persisted evaluation cache without re-running analysis, plus
+    exact counts of any newly synced active jobs added since the last evaluation.
+    """
+    user_id = user_payload["sub"]
+    cur_bg = _BACKGROUND_ANALYSIS_STATE.get(user_id)
+    if cur_bg and cur_bg.get("status") == "RUNNING":
+        return {
+            "status": "RUNNING",
+            "has_cached_results": False,
+            "evaluated_today": False,
+            "last_analyzed_at": None,
+            "active_jobs_in_db": cur_bg.get("total", 0),
+            "evaluated_jobs_count": cur_bg.get("completed", 0),
+            "new_jobs_available": False,
+            "new_jobs_count": 0,
+            "results": None,
+        }
+
+    active_rows = (await session.execute(select(CompanyJob.id).where(CompanyJob.is_active == True))).scalars().all()
+    active_ids = set(str(r) for r in active_rows)
+    active_count = len(active_ids)
+
+    cached = _load_user_eval_cache(user_id)
+    if cached and cached.get("results"):
+        eval_iso = cached.get("evaluated_at")
+        eval_today = _is_evaluated_today(eval_iso)
+        eval_ids = set(str(x) for x in (cached.get("evaluated_db_job_ids") or []))
+        if eval_ids:
+            new_jobs_cnt = len(active_ids - eval_ids)
+        else:
+            new_jobs_cnt = max(0, active_count - int(cached.get("active_jobs_at_eval", active_count)))
+
+        return {
+            "status": "COMPLETED",
+            "has_cached_results": True,
+            "evaluated_today": eval_today,
+            "last_analyzed_at": eval_iso,
+            "active_jobs_in_db": active_count,
+            "evaluated_jobs_count": len(eval_ids) if eval_ids else int(cached.get("active_jobs_at_eval", 0)),
+            "new_jobs_available": new_jobs_cnt > 0,
+            "new_jobs_count": new_jobs_cnt,
+            "results": cached["results"] if include_results else None,
+        }
+
+    # Check PostgreSQL AnalysisJobResult timestamps in case disk cache was not yet saved
+    ajr_rows = (
+        await session.execute(
+            select(AnalysisJobResult.job_id, AnalysisJobResult.analyzed_at)
+            .where(AnalysisJobResult.user_id == user_id)
+        )
+    ).all()
+    if ajr_rows:
+        eval_ids = {str(r[0]) for r in ajr_rows if r[0]}
+        latest_dt = max((r[1] for r in ajr_rows if r[1]), default=None)
+        eval_iso = latest_dt.isoformat() if latest_dt else None
+        new_jobs_cnt = len(active_ids - eval_ids)
+        return {
+            "status": "IDLE",
+            "has_cached_results": False,
+            "evaluated_today": False,
+            "last_analyzed_at": eval_iso,
+            "active_jobs_in_db": active_count,
+            "evaluated_jobs_count": len(eval_ids),
+            "new_jobs_available": new_jobs_cnt > 0,
+            "new_jobs_count": new_jobs_cnt,
+            "results": None,
+        }
+
+    return {
+        "status": "IDLE",
+        "has_cached_results": False,
+        "evaluated_today": False,
+        "last_analyzed_at": None,
+        "active_jobs_in_db": active_count,
+        "evaluated_jobs_count": 0,
+        "new_jobs_available": False,
+        "new_jobs_count": 0,
+        "results": None,
+    }
+
+
 @app.post("/api/analyze/start", status_code=status.HTTP_202_ACCEPTED)
 async def start_background_analysis(
     req: RunAnalysisRequest,
@@ -676,9 +938,40 @@ async def start_background_analysis(
     """
     Non-blocking endpoint: starts Pro ATS evaluation across all selected/available jobs
     in the background and immediately returns a task handle for incremental polling.
+    Respects once-a-day cached results unless req.force is True or custom filters are set.
     """
     user_id = user_payload["sub"]
     ctx = await _load_user_analysis_context(user_id, session)
+
+    if not req.force and _is_full_all_request(req):
+        cached = _load_user_eval_cache(user_id)
+        if cached and cached.get("results") and _is_evaluated_today(cached.get("evaluated_at")):
+            res_dict = cached["results"]
+            _BACKGROUND_ANALYSIS_STATE[user_id] = {
+                "task_id": "CACHED-TODAY",
+                "status": "COMPLETED",
+                "stage": "Loaded today's evaluation cache.",
+                "current_company": "",
+                "total": res_dict.get("total_analyzed", 0),
+                "completed": len(res_dict.get("all_results", [])),
+                "progress_pct": 100,
+                "exact_matches_count": res_dict.get("exact_matches_count", 0),
+                "action_needed_count": res_dict.get("action_needed_count", 0),
+                "cross_domain_count": res_dict.get("cross_domain_count", 0),
+                "divergent_count": res_dict.get("divergent_count", 0),
+                "no_openings_count": res_dict.get("no_openings_count", 0),
+                "items_stream": list(res_dict.get("all_results", [])),
+                "error": None,
+            }
+            return {
+                "task_id": "CACHED-TODAY",
+                "status": "COMPLETED",
+                "cached": True,
+                "stage": "Already evaluated today — serving cached results.",
+                "total": res_dict.get("total_analyzed", 0),
+                "completed": len(res_dict.get("all_results", [])),
+                "progress_pct": 100,
+            }
 
     prior_task = _BACKGROUND_ANALYSIS_TASKS.get(user_id)
     if prior_task and not prior_task.done():
@@ -789,6 +1082,9 @@ async def analyze_jobs(
         candidate_markdown=ctx["candidate_markdown"],
         user_email=ctx["user_email"]
     )
+
+    if _is_full_all_request(req):
+        _save_user_eval_cache(user_id, analysis_dict)
 
     return analysis_dict
 
@@ -1009,6 +1305,7 @@ class ProATSEvalRequest(BaseModel):
     role_title: Optional[str] = ""
     company_name: Optional[str] = ""
     api_key: Optional[str] = None
+    parsed_jd_override: Optional[Dict[str, Any]] = None
 
 
 class ATSFeedbackItem(BaseModel):
@@ -1029,6 +1326,7 @@ class ATSReworkRequest(BaseModel):
     company_name: Optional[str] = ""
     feedback_items: List[ATSFeedbackItem]
     api_key: Optional[str] = None
+    parsed_jd_override: Optional[Dict[str, Any]] = None
 
 
 async def _resolve_pro_ats_context(
@@ -1113,7 +1411,8 @@ async def ats_pro_evaluate_stream(
             company_name=req.company_name or "",
             candidate_profile_yaml=ctx["cand_yaml"],
             api_key=ctx["effective_key"],
-            endpoint=ctx["user_endpoint"]
+            endpoint=ctx["user_endpoint"],
+            parsed_jd_override=req.parsed_jd_override,
         ),
         media_type="application/x-ndjson"
     )
@@ -1145,7 +1444,8 @@ async def ats_rework_stream(
             company_name=req.company_name or "",
             candidate_profile_yaml=ctx["cand_yaml"],
             api_key=ctx["effective_key"],
-            endpoint=ctx["user_endpoint"]
+            endpoint=ctx["user_endpoint"],
+            parsed_jd_override=req.parsed_jd_override,
         ),
         media_type="application/x-ndjson"
     )
@@ -1173,7 +1473,8 @@ async def ats_rework_sync(
         company_name=req.company_name or "",
         candidate_profile_yaml=ctx["cand_yaml"],
         api_key=ctx["effective_key"],
-        endpoint=ctx["user_endpoint"]
+        endpoint=ctx["user_endpoint"],
+        parsed_jd_override=req.parsed_jd_override,
     )
 
 @app.post("/api/tailor/drive-upload")

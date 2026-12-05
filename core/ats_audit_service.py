@@ -165,7 +165,7 @@ class ProATSAuditEngine:
 
         bullets = [
             ln.strip() for ln in text.splitlines()
-            if ln.strip().startswith(("-", "*", "•")) or re.match(r"^\d+\.\s+", ln.strip())
+            if ProATSAuditEngine._is_real_bullet(ln)
         ]
         total_bullets = len(bullets)
         quantified_bullets = 0
@@ -177,7 +177,8 @@ class ProATSAuditEngine:
 
         for b in bullets:
             b_low = b.lower()
-            clean_b = re.sub(r"^[-*•\d.)\s]+", "", b).strip()
+            clean_b = re.sub(r"^(?:[-*•]+|\d+\.)\s+", "", b).strip()
+            clean_b = re.sub(r"\*{1,2}", "", clean_b).strip()
             clean_b_low = clean_b.lower()
             if re.search(r"\b\d+(?:[.,]\d+)?%|\b\d+\s*(?:x|ms|s|kb|mb|gb|tb|qps|rps|users|clients|k\b|m\b)|\$\d+", b_low):
                 quantified_bullets += 1
@@ -338,6 +339,76 @@ class ProATSAuditEngine:
         }
 
     @staticmethod
+    def _is_real_bullet(raw_line: str) -> bool:
+        """Detects genuine Markdown bullet lines while ignoring bold/italic emphasis headers (*Italic*, **Bold**)."""
+        s = (raw_line or "").strip()
+        if not s:
+            return False
+        # Require whitespace after '-', '*', '•', or numbered prefix '1. '
+        if not re.match(r"^(?:[-*•]\s+|\d+\.\s+)", s):
+            return False
+        body = re.sub(r"^(?:[-*•]+|\d+\.)\s+", "", s).strip()
+        body_clean = re.sub(r"\*{1,2}", "", body).strip()
+        if not body_clean:
+            return False
+        # Ignore role/date metadata lines even if bulleted
+        if re.match(r"^(?:role|location|duration|period)\s*:", body_clean, re.I):
+            return False
+        return True
+
+    @staticmethod
+    def _clean_md_text(val: str) -> str:
+        """Removes residual markdown emphasis asterisks/backticks cleanly for UI display."""
+        cleaned = re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", val or "")
+        return cleaned.replace("**", "").strip(" *`")
+
+    @staticmethod
+    def _tailored_bullet_suggestion(clean_bullet: str, target_title: str, matched_kws: List[str], jd_skills: List[str]) -> Tuple[str, str]:
+        """Builds a unique, context-aware title and recommendation specific to the bullet's actual topic."""
+        low = clean_bullet.lower()
+        # Extract short bolded topic prefix if present e.g. "Multi-Agent Orchestration: Architected..."
+        topic_m = re.match(r"^([A-Za-z0-9 &/+\-]{3,38}):\s*", clean_bullet)
+        topic = topic_m.group(1).strip() if topic_m else " ".join(clean_bullet.split()[:5]).rstrip(".,;:")
+
+        unmatched_in_bullet = [s for s in jd_skills if s and s.lower() not in low][:2]
+        stack_hint = f" If authentic to this task, mention {', '.join(unmatched_in_bullet)}." if unmatched_in_bullet else ""
+
+        if any(k in low for k in ("agent", "orchestrat", "adk", "langgraph", "autogen", "crewai", "workflow")):
+            return (
+                f"Quantify '{topic}' agentic scale & reliability",
+                f"Specify agent task completion rate %, multi-agent latency (ms/s), or concurrent workflows handled on '{topic}'.{stack_hint}"
+            )
+        if any(k in low for k in ("rag", "retrieval", "vector", "pgvector", "qdrant", "chroma", "embedding", "search")):
+            return (
+                f"Quantify '{topic}' retrieval accuracy & corpus size",
+                f"Add retrieval recall/precision %, document chunk volume (e.g. 50K+ docs), or search p95 latency reduction % on '{topic}'.{stack_hint}"
+            )
+        if any(k in low for k in ("api", "fastapi", "endpoint", "microservice", "backend", "websocket", "server")):
+            return (
+                f"Measure '{topic}' API throughput, latency, or SLA",
+                f"Cite peak QPS/RPS handled, p95 response latency improvement %, or production uptime % for '{topic}'.{stack_hint}"
+            )
+        if any(k in low for k in ("docker", "kubernetes", "aws", "azure", "gcp", "terraform", "ci/cd", "deploy", "cloud")):
+            return (
+                f"Add deployment speed or cloud efficiency metrics to '{topic}'",
+                f"Quantify release time reduction %, container/pod scale, or cloud cost optimization % on '{topic}'.{stack_hint}"
+            )
+        if any(k in low for k in ("observability", "opentelemetry", "langsmith", "monitor", "grafana", "prometheus", "trace", "log")):
+            return (
+                f"Quantify '{topic}' monitoring coverage & MTTR impact",
+                f"Include daily traces/events monitored, MTTD/MTTR reduction %, or alert precision gain for '{topic}'.{stack_hint}"
+            )
+        if any(k in low for k in ("database", "postgres", "sql", "redis", "cache", "kafka", "queue")):
+            return (
+                f"Add query speedup or throughput stats to '{topic}'",
+                f"Include query time reduction %, cache hit rate %, or message throughput/sec delivered on '{topic}'.{stack_hint}"
+            )
+        return (
+            f"Add measurable outcome or scale to '{topic}'",
+            f"Pair '{topic}' with a verified impact figure aligned to {target_title} (e.g., users impacted, runtime speedup %, or error reduction).{stack_hint}"
+        )
+
+    @staticmethod
     def prepare_candidate_context(
         candidate_markdown: str,
         candidate_profile_yaml: Optional[str] = None
@@ -354,6 +425,9 @@ class ProATSAuditEngine:
                 user_name="Candidate"
             )
         matcher = JobMatcher(prof_dict)
+        computed_exp = DocumentProfileAnalyzer.compute_work_experience_years(clean_doc)
+        if computed_exp is not None:
+            matcher.candidate_exp_years = computed_exp
         base_skill_set: Set[str] = set(s.lower() for s in (cand_skills or []) + list(matcher.verified_skills or []))
         structure_audit = ProATSAuditEngine._audit_parseability_and_impact(clean_doc)
         lines_with_sec = ProATSAuditEngine._extract_lines_with_sections(clean_doc)
@@ -398,6 +472,9 @@ class ProATSAuditEngine:
                     user_name="Candidate"
                 )
             matcher = JobMatcher(prof_dict)
+            computed_exp = DocumentProfileAnalyzer.compute_work_experience_years(clean_doc)
+            if computed_exp is not None:
+                matcher.candidate_exp_years = computed_exp
             cand_skill_set = set(s.lower() for s in (cand_skills or []) + list(matcher.verified_skills or []))
             structure_audit = ProATSAuditEngine._audit_parseability_and_impact(clean_doc)
             lines_with_sec = None
@@ -530,6 +607,17 @@ class ProATSAuditEngine:
             parseability_score=parseability_score,
             findings=findings,
         )
+        matched_all = sorted(list(set(m_matched + n_matched)))
+        already_present = ProATSAuditEngine._build_already_present_summary(
+            clean_doc=clean_doc,
+            structure_audit=structure_audit,
+            m_matched=m_matched,
+            n_matched=n_matched,
+            framing_list=m_framing + n_framing,
+            cand_exp=cand_exp,
+            parsed_jd=parsed_jd,
+            lines_with_sec=lines_with_sec,
+        )
         return {
             "overall_score": overall_score,
             "verdict": verdict,
@@ -547,9 +635,10 @@ class ProATSAuditEngine:
                 "ATS Parseability (10%)": parseability_score
             },
             "section_scores": section_scores,
+            "already_present": already_present,
             "findings": findings,
             "knockout_checks": knockout_checks,
-            "matched_keywords": sorted(list(set(m_matched + n_matched))),
+            "matched_keywords": matched_all,
             "framing_opportunities": m_framing + n_framing,
             "missing_must_haves": m_missing,
             "missing_nice_to_haves": n_missing,
@@ -558,21 +647,78 @@ class ProATSAuditEngine:
         }
 
     @staticmethod
+    def _build_already_present_summary(
+        clean_doc: str,
+        structure_audit: Dict[str, Any],
+        m_matched: List[str],
+        n_matched: List[str],
+        framing_list: List[Dict[str, str]],
+        cand_exp: float,
+        parsed_jd: Dict[str, Any],
+        lines_with_sec: Optional[List[Tuple[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Captures verified strengths & evidence already present in the candidate document."""
+        if lines_with_sec is None:
+            lines_with_sec = ProATSAuditEngine._extract_lines_with_sections(clean_doc)
+        matched_low = {str(k).lower() for k in (m_matched + n_matched) if k}
+        strong_bullets: List[Dict[str, str]] = []
+        for sec, ln in lines_with_sec:
+            if "education" in sec.lower() or "skill" in sec.lower() or "header" in sec.lower():
+                continue
+            if not ProATSAuditEngine._is_real_bullet(ln):
+                continue
+            cleaned = ProATSAuditEngine._clean_md_text(re.sub(r"^(?:[-*•]+|\d+\.)\s+", "", ln).strip())
+            low = cleaned.lower()
+            has_num = bool(re.search(r"\b\d+(?:[.,]\d+)?%|\b\d+\s*(?:x|ms|s|kb|mb|gb|tb|qps|rps|users|clients|k\b|m\b)|\$\d+", low))
+            has_kw = any(k in low for k in matched_low if len(k) >= 2)
+            if has_num or (has_kw and len(cleaned.split()) >= 8):
+                strong_bullets.append({"section": sec, "text": cleaned})
+            if len(strong_bullets) >= 6:
+                break
+
+        contacts = []
+        if structure_audit.get("has_email"):
+            contacts.append("Email")
+        if structure_audit.get("has_phone"):
+            contacts.append("Phone")
+        if structure_audit.get("has_link"):
+            contacts.append("LinkedIn / GitHub Link")
+
+        return {
+            "matched_must_haves": list(m_matched),
+            "matched_preferred": list(n_matched),
+            "framing_already_covered": [f"{f['candidate_skill']} (~ {f['jd_skill']})" for f in framing_list],
+            "strong_bullets": strong_bullets,
+            "sections_detected": list(structure_audit.get("sections_found") or []),
+            "contact_detected": contacts,
+            "total_bullets": int(structure_audit.get("total_bullets", 0) or 0),
+            "quantified_bullets_pct": float(structure_audit.get("quantification_pct", 0.0) or 0.0),
+            "experience_years": cand_exp,
+            "required_experience": parsed_jd.get("experience_asked", "N/A"),
+        }
+
+    @staticmethod
     def _extract_lines_with_sections(doc_text: str) -> List[Tuple[str, str]]:
-        """Maps each non-empty line to its enclosing section heading."""
+        """Maps each non-empty line to its enclosing cleaned section heading."""
         current_section = "Header / Top"
         items: List[Tuple[str, str]] = []
+        seen_top_name = False
         for raw in (doc_text or "").splitlines():
             line = raw.strip()
             if not line:
                 continue
             if line.startswith("#"):
-                heading = line.lstrip("#").strip()
-                if heading and len(heading) <= 60:
-                    current_section = heading
+                heading = ProATSAuditEngine._clean_md_text(line.lstrip("#").strip())
+                if heading and len(heading) <= 85:
+                    if not seen_top_name and line.startswith("# "):
+                        seen_top_name = True
+                        current_section = "Header / Summary"
+                    else:
+                        current_section = heading
                 continue
-            if re.match(r"^(summary|professional summary|profile|technical skills|skills|core competencies|experience|professional experience|work history|projects|education|certifications)\s*[:\-]?$", line, re.I):
-                current_section = line.rstrip(":- ")
+            clean_heading = ProATSAuditEngine._clean_md_text(line).rstrip(":- ")
+            if re.match(r"^(summary|professional summary|profile|technical skills|skills|core competencies|experience|professional experience|work history|projects|education|certifications)\s*[:\-]?$", clean_heading, re.I):
+                current_section = clean_heading
                 continue
             items.append((current_section, line))
         return items
@@ -679,10 +825,13 @@ class ProATSAuditEngine:
         filler_seen = 0
         pronoun_seen = 0
         vague_seen = 0
+        jd_skills_list = list(parsed_jd.get("skills_required") or [])
         for sec, ln in lines_with_sec:
-            clean_ln = re.sub(r"^[-*•\d.)\s]+", "", ln).strip()
+            if "education" in sec.lower() or "header" in sec.lower():
+                continue
+            is_bullet = ProATSAuditEngine._is_real_bullet(ln)
+            clean_ln = ProATSAuditEngine._clean_md_text(re.sub(r"^(?:[-*•]+|\d+\.)\s+", "", ln).strip())
             low_ln = clean_ln.lower()
-            is_bullet = ln.startswith(("-", "*", "•")) or bool(re.match(r"^\d+\.\s+", ln))
 
             matched_filler = None
             for fp in WEAK_FILLER_PHRASES:
@@ -691,40 +840,50 @@ class ProATSAuditEngine:
                     matched_filler = m_f.group(0)
                     break
             if matched_filler and filler_seen < 4:
-                filler_seen += 1
-                findings.append({
-                    "id": ProATSAuditEngine._finding_id("unwanted-filler", clean_ln),
-                    "category": "unwanted",
-                    "severity": "High",
-                    "section": sec,
-                    "excerpt": clean_ln,
-                    "title": f"Weak filler phrase '{matched_filler}' weakens bullet authority",
-                    "reason": "Phrases like 'responsible for', 'worked on', or 'assisted in' signal passive duty rather than ownership/results.",
-                    "recommendation": "Strip the filler phrase and lead directly with a crisp ownership verb + measurable result.",
-                    "question_for_user": "Approve removing this filler phrase, or supply the exact engineering outcome/metric to replace it.",
-                    "suggested_default": "Remove filler phrase and rewrite with strong ownership verb",
-                    "estimated_gain": "+1.4%",
-                    "status": "open",
-                })
-                continue
+                stripped_preview = ProATSAuditEngine._strip_leading_fillers_and_pronouns(clean_ln).lower()
+                # Never suggest cleanup if it drops a matched JD technical keyword
+                drops_kw = any(k in low_ln and k not in stripped_preview for k in matched_low if len(k) >= 2)
+                if not drops_kw and len(stripped_preview.split()) >= 3:
+                    filler_seen += 1
+                    topic_snip = " ".join(clean_ln.split()[:5]).rstrip(".,;:")
+                    findings.append({
+                        "id": ProATSAuditEngine._finding_id("unwanted-filler", clean_ln),
+                        "category": "unwanted",
+                        "severity": "High",
+                        "section": sec,
+                        "excerpt": clean_ln,
+                        "title": f"Upgrade passive phrasing '{matched_filler}' in '{topic_snip}'",
+                        "reason": f"Phrase '{matched_filler}' signals passive duty rather than engineering ownership (only phrasing changes — keywords preserved).",
+                        "recommendation": f"Replace '{matched_filler}' and open '{topic_snip}' directly with a strong action verb + measurable outcome.",
+                        "question_for_user": "Approve upgrading passive phrasing, or enter the exact engineering outcome/metric.",
+                        "suggested_default": "Upgrade filler phrase with strong ownership verb without removing technical terms",
+                        "estimated_gain": "+1.4%",
+                        "status": "open",
+                    })
+                    continue
 
             if ("http" not in low_ln and "@" not in low_ln) and PRONOUN_PATTERN.search(clean_ln) and pronoun_seen < 3:
-                pronoun_seen += 1
-                findings.append({
-                    "id": ProATSAuditEngine._finding_id("unwanted-pronoun", clean_ln),
-                    "category": "unwanted",
-                    "severity": "Medium",
-                    "section": sec,
-                    "excerpt": clean_ln,
-                    "title": "First-person pronoun ('I/my/we/our') detected",
-                    "reason": "Standard ATS & executive resume convention avoids first-person pronouns in favor of concise implied third-person phrasing.",
-                    "recommendation": "Remove first-person pronouns while keeping the factual action intact.",
-                    "question_for_user": "Approve removing first-person pronouns in this line (or provide revised wording).",
-                    "suggested_default": "Remove first-person pronouns cleanly",
-                    "estimated_gain": "+0.9%",
-                    "status": "open",
-                })
-                continue
+                stripped_preview = ProATSAuditEngine._strip_leading_fillers_and_pronouns(clean_ln).lower()
+                drops_kw = any(k in low_ln and k not in stripped_preview for k in matched_low if len(k) >= 2)
+                if not drops_kw and len(stripped_preview.split()) >= 3:
+                    pronoun_seen += 1
+                    p_match = PRONOUN_PATTERN.search(clean_ln)
+                    p_word = p_match.group(0) if p_match else "I/my"
+                    findings.append({
+                        "id": ProATSAuditEngine._finding_id("unwanted-pronoun", clean_ln),
+                        "category": "unwanted",
+                        "severity": "Medium",
+                        "section": sec,
+                        "excerpt": clean_ln,
+                        "title": f"Tighten first-person pronoun '{p_word}' in {sec}",
+                        "reason": "Enterprise ATS & executive standards avoid first-person pronouns in favor of implied third-person phrasing.",
+                        "recommendation": f"Drop '{p_word}' and start cleanly with the action verb while keeping all facts & keywords intact.",
+                        "question_for_user": "Approve tightening first-person pronouns in this line (or provide revised wording).",
+                        "suggested_default": "Clean first-person pronouns while keeping all facts intact",
+                        "estimated_gain": "+0.9%",
+                        "status": "open",
+                    })
+                    continue
 
             if is_bullet and vague_seen < 3 and "skill" not in sec.lower():
                 has_num = bool(re.search(r"\b\d+(?:[.,]\d+)?%|\b\d+\s*(?:x|ms|s|kb|mb|gb|tb|qps|rps|users|clients|k\b|m\b)|\$\d+", low_ln))
@@ -732,18 +891,21 @@ class ProATSAuditEngine:
                 words_in_b = re.findall(r"\b[a-zA-Z]{2,}\b", clean_ln)
                 if len(words_in_b) <= 6 and not has_num and not has_tech_kw:
                     vague_seen += 1
+                    snip = " ".join(clean_ln.split()[:6]).rstrip(".,;:")
+                    hint_kws = ", ".join(jd_skills_list[:2]) or "target stack"
+                    is_tiny_stub = len(words_in_b) <= 3
                     findings.append({
-                        "id": ProATSAuditEngine._finding_id("unwanted-vague", clean_ln),
-                        "category": "unwanted",
+                        "id": ProATSAuditEngine._finding_id("unwanted-vague" if is_tiny_stub else "imp-enrich", clean_ln),
+                        "category": "unwanted" if is_tiny_stub else "improvable",
                         "severity": "High",
                         "section": sec,
                         "excerpt": clean_ln,
-                        "title": "Low-signal / generic bullet lacks both tech stack and metric",
-                        "reason": "Generic bullets consume prime recruiter 6-second attention without contributing keyword or STAR impact value.",
-                        "recommendation": "Either remove this redundant bullet completely or enrich it with the exact tech stack & outcome.",
-                        "question_for_user": "Type 'remove' to drop this weak bullet, OR enter the specific tech stack + measurable outcome to upgrade it.",
-                        "suggested_default": "remove",
-                        "estimated_gain": "+1.5%",
+                        "title": f"Enrich vague/concise line with tech stack & STAR metric: '{snip}'",
+                        "reason": "Short bullets without technical stack or metrics miss ATS ranking credit — upgrading them (or asking chat to build a STAR point) boosts score safely.",
+                        "recommendation": f"Rephrase '{snip}' to highlight real {hint_kws} usage and measurable engineering impact (never auto-removed).",
+                        "question_for_user": "Share the real production system, tools, and measurable outcome behind this line so we can upgrade it to STAR format.",
+                        "suggested_default": "",
+                        "estimated_gain": "+2.0%",
                         "status": "open",
                     })
 
@@ -783,12 +945,11 @@ class ProATSAuditEngine:
         unquantified_count = 0
         weak_verb_count = 0
         for sec, ln in lines_with_sec:
-            if "skill" in sec.lower() or "education" in sec.lower() or "header" in sec.lower():
+            if "skill" in sec.lower() or "education" in sec.lower() or "header" in sec.lower() or "summary" in sec.lower():
                 continue
-            is_bullet = ln.startswith(("-", "*", "•")) or bool(re.match(r"^\d+\.\s+", ln))
-            if not is_bullet:
+            if not ProATSAuditEngine._is_real_bullet(ln):
                 continue
-            clean_ln = re.sub(r"^[-*•\d.)\s]+", "", ln).strip()
+            clean_ln = ProATSAuditEngine._clean_md_text(re.sub(r"^(?:[-*•]+|\d+\.)\s+", "", ln).strip())
             low_ln = clean_ln.lower()
             words_in_b = re.findall(r"\b[a-zA-Z]{2,}\b", clean_ln)
             if len(words_in_b) < 5:
@@ -799,15 +960,16 @@ class ProATSAuditEngine:
             if fw in WEAK_OPENING_MAP and weak_verb_count < 4:
                 weak_verb_count += 1
                 strong = WEAK_OPENING_MAP[fw]
+                topic_s = " ".join(clean_ln.split()[:5]).rstrip(".,;:")
                 findings.append({
                     "id": ProATSAuditEngine._finding_id("imp-verb", clean_ln),
                     "category": "improvable",
                     "severity": "Medium",
                     "section": sec,
                     "excerpt": clean_ln,
-                    "title": f"Upgrade weak opening verb '{first_word_m.group(1)}' -> '{strong}'",
-                    "reason": "Strong executive action verbs ('Architected', 'Engineered', 'Spearheaded') boost Action Impact score and recruiter confidence.",
-                    "recommendation": f"Replace leading '{first_word_m.group(1)}' with '{strong}' and emphasize technical ownership.",
+                    "title": f"Replace weak verb '{first_word_m.group(1)}' -> '{strong}' ({topic_s})",
+                    "reason": "Executive action verbs boost Action Impact score and signal architectural ownership.",
+                    "recommendation": f"Change '{first_word_m.group(1)}' to '{strong}' on '{topic_s}' and highlight measurable outcome.",
                     "question_for_user": f"Confirm replacing '{first_word_m.group(1)}' with '{strong}' (add any extra technical detail if helpful).",
                     "suggested_default": f"Replace weak verb with '{strong}'",
                     "estimated_gain": "+1.2%",
@@ -818,15 +980,18 @@ class ProATSAuditEngine:
             has_metric = bool(re.search(r"\b\d+(?:[.,]\d+)?%|\b\d+\s*(?:x|ms|s|kb|mb|gb|tb|qps|rps|users|clients|k\b|m\b)|\$\d+", low_ln))
             if not has_metric and unquantified_count < 5:
                 unquantified_count += 1
+                u_title, u_rec = ProATSAuditEngine._tailored_bullet_suggestion(
+                    clean_ln, target_title, matched_keywords, jd_skills_list
+                )
                 findings.append({
                     "id": ProATSAuditEngine._finding_id("imp-metric", clean_ln),
                     "category": "improvable",
                     "severity": "High",
                     "section": sec,
                     "excerpt": clean_ln,
-                    "title": "Experience bullet lacks measurable STAR impact/metric",
-                    "reason": "Hiring managers and top ATS scorers prioritize quantified outcomes (%, latency, scale, cost, users).",
-                    "recommendation": "Attach a real business or engineering metric (e.g., 'cut p95 latency 38%', 'served 12k daily queries').",
+                    "title": u_title,
+                    "reason": "Hiring managers and enterprise ATS prioritize quantified STAR outcomes tied directly to the system built.",
+                    "recommendation": u_rec,
                     "question_for_user": "What real measurable metric, scale, or outcome did this work achieve? (Never invent — enter true figures only).",
                     "suggested_default": "",
                     "estimated_gain": "+2.4%",
@@ -872,6 +1037,46 @@ class ProATSAuditEngine:
                     "status": "open",
                 })
 
+        focus_x = jd_skills_list[0] if len(jd_skills_list) > 0 else target_title
+        focus_y = jd_skills_list[1] if len(jd_skills_list) > 1 else (must_missing[0] if must_missing else "production scalability & reliability")
+        for f_item in findings:
+            fid = f_item.get("id", "")
+            f_title = f_item.get("title", "this section")
+            f_excerpt = (f_item.get("excerpt") or "")[:160]
+            f_sec = f_item.get("section", "Experience")
+            if fid.startswith(("miss-kw", "miss-pref")):
+                m_kw = re.search(r":\s*(.+)$", f_title)
+                gap_skill = m_kw.group(1).strip() if m_kw else focus_x
+                f_item["rephrase_prompt"] = (
+                    f"Look at my existing experience & skills for '{gap_skill}'. Rephrase an existing relevant line or summary bullet "
+                    f"to highlight authentic adjacency to {gap_skill} and {focus_y} cleanly (strictly improve ATS score for {target_title} @ {target_company}, "
+                    f"never fabricate experience, and keep changes isolated to this tailored working draft — never alter my base uploaded document)."
+                )
+                f_item["star_gather_prompt"] = (
+                    f"Interview me before editing my document for '{gap_skill}': Ask me 3 quick questions about a real production issue I resolved, "
+                    f"what system/tools I owned involving {gap_skill} (or closely related stack), and the measurable result achieved — then use my real answer "
+                    f"to frame a brand-new STAR-pattern bullet strictly in this tailored draft without changing my base uploaded document."
+                )
+            elif fid.startswith("imp-summary"):
+                f_item["rephrase_prompt"] = (
+                    f"Rephrase my Professional Summary heading & opening paragraph to highlight my existing strengths in {focus_x} and {focus_y} "
+                    f"aligned to {target_title} at {target_company}, preserving all verified years and facts strictly in this tailored draft."
+                )
+                f_item["star_gather_prompt"] = (
+                    f"Ask me 3 targeted questions about my highest-impact production project or architectural ownership relevant to {target_title} @ {target_company} "
+                    f"(problem solved, systems owned, measurable metric) so we can sharpen my tailored Summary and add a high-scoring STAR bullet without touching my base document."
+                )
+            else:
+                f_item["rephrase_prompt"] = (
+                    f"Rephrase this existing line in '{f_sec}' — \"{f_excerpt}\" — highlighting authentic connections to {focus_x} and {focus_y} "
+                    f"with a strong STAR action verb so my ATS score increases (never decreases) and without modifying my base uploaded document."
+                )
+                f_item["star_gather_prompt"] = (
+                    f"Let's strengthen '{f_excerpt}' using real STAR evidence. Ask me: (1) what production issue or bottleneck occurred on this system, "
+                    f"(2) what components/architecture I personally owned and how I fixed it, and (3) the measurable latency/scale/reliability outcome — "
+                    f"then wait for my answer before crafting an upgraded STAR bullet in this tailored draft only."
+                )
+
         return findings
 
     @staticmethod
@@ -912,35 +1117,48 @@ class ProATSAuditEngine:
 
     @staticmethod
     def _build_deterministic_pro_review(report: Dict[str, Any]) -> str:
-        """Generates a structured Senior Recruiter + Hiring Manager critique when LLM is unavailable."""
+        """Generates a structured Senior Recruiter + Hiring Manager critique anchored on what already exists."""
         jd = report["parsed_job_data"]
         dims = report["dimension_scores"]
         missing = report["missing_must_haves"]
         framing = report["framing_opportunities"]
         p_issues = report["parseability_report"]["parseability_issues"]
+        already = report.get("already_present") or {}
+        strong_b = already.get("strong_bullets") or []
+
+        existing_kw_str = ", ".join(report["matched_keywords"][:12]) or "Core verified engineering stack"
+        existing_bullets_md = "\n".join(
+            f"- [{b['section']}] {b['text'][:160]}"
+            for b in strong_b[:4]
+        ) or "- Technical bullets parsed cleanly across standard experience sections."
 
         framing_lines = "\n".join(
-            f"- Reframe **{f['candidate_skill']}** explicitly as **{f['jd_skill']}** (exact ATS string match)."
+            f"- Rephrase **{f['candidate_skill']}** alongside **{f['jd_skill']}** (preserves facts, boosts exact ATS score)."
             for f in framing[:6]
-        ) or "- No acronym/synonym mismatches detected."
+        ) or "- All verified skills already use JD-aligned phrasing."
 
         missing_lines = "\n".join(
-            f"- **`{m}`**: Missing exact match in your Skills & Experience sections."
+            f"- **`{m}`**: Not explicitly detected yet — share a real production story in Chat or add only if you have hands-on ownership."
             for m in missing[:8]
-        ) or "- All extracted must-have keywords are present!"
+        ) or "- Zero missing mandatory JD keywords!"
 
         issue_lines = "\n".join(f"- {iss}" for iss in p_issues) or "- Clean ATS hierarchy and section headers."
 
         return (
             f"### 1. Recruiter 6-Second Scan Verdict\n"
             f"- **Verdict**: **{report['verdict']}** (**{report['overall_score']}%**) for **{jd['title']}** at **{jd['company_name']}**.\n"
-            f"- **Primary Strength**: Semantic fit scored **{dims['Semantic Role Fit (15%)']}%** with **{len(report['matched_keywords'])}** exact technical keyword matches.\n\n"
-            f"### 2. ATS Knockout & Screening Breakdown\n"
+            f"- **Score Breakdown**: Must-Have `{dims['Must-Have Keywords (40%)']}%` · Preferred `{dims['Preferred Stack (20%)']}%` · Semantic `{dims['Semantic Role Fit (15%)']}%` · STAR Impact `{dims['STAR Impact & Metrics (15%)']}%` · Parseability `{dims['ATS Parseability (10%)']}%`.\n\n"
+            f"### 2. What Already Exists & Scores Well in Your Document\n"
+            f"- **Verified Keywords Already Covered ({len(report['matched_keywords'])})**: {existing_kw_str}\n"
+            f"- **Verified Experience Tenure**: **{report.get('candidate_exp_years', 0):.1f} yrs** (Required: **{jd.get('experience_asked', 'N/A')}**)\n"
+            f"- **Existing Strong Achievements Detected**:\n{existing_bullets_md}\n\n"
+            f"### 3. ATS Knockout & Screening Checks\n"
             + "\n".join(f"- **{g['gate']} [{g['status']}]**: {g['detail']}" for g in report["knockout_checks"])
-            + f"\n\n### 3. Semantic Framing Quick Wins (Zero Fabrication)\n{framing_lines}\n\n"
-            f"### 4. Critical Missing Must-Have Keywords\n{missing_lines}\n\n"
-            f"### 5. Structural & STAR Impact Improvements\n{issue_lines}\n"
-            f"- **Action Plan**: Ask the chat agent below to apply framing synonyms, tune your Professional Summary for **{jd['company_name']}**, or click **Open in Document Tailor Workbench (Alter & Save)** to edit and export your tailored PDF."
+            + f"\n\n### 4. Score-Boosting Opportunities (Zero Score Loss)\n"
+            f"**Semantic Rephrasing Wins:**\n{framing_lines}\n\n"
+            f"**JD Requirements Missing / Needs STAR Evidence:**\n{missing_lines}\n\n"
+            f"### 5. Actionable Next Steps (Tailored Draft Only)\n{issue_lines}\n"
+            f"- Click any clickable **Rephrase** or **Gather STAR Production Story** button on a finding to prompt the Chat Coach directly (your base uploaded document remains untouched)."
         )
 
     @staticmethod
@@ -958,19 +1176,22 @@ class ProATSAuditEngine:
 
         jd = report["parsed_job_data"]
         dims = report["dimension_scores"]
+        already = report.get("already_present") or {}
+        strong_b = [b.get("text", "")[:140] for b in (already.get("strong_bullets") or [])[:4]]
         prompt = f"""
 You are a Senior Technical Recruiter, Principal Hiring Manager, and Workday/Greenhouse ATS Architect.
-Perform an exhaustive, brutally honest PRO ATS audit comparing the candidate's real document against the target Job Description.
+Perform a thorough, structured PRO ATS audit comparing the candidate's real document against the target Job Description.
 
 COMPUTED ATS METRICS:
 - Overall ATS Score: {report['overall_score']}% ({report['verdict']})
-- Target Role: {jd['title']} @ {jd['company_name']} (Exp Required: {jd['experience_asked']})
+- Target Role: {jd['title']} @ {jd['company_name']} (Exp Required: {jd['experience_asked']}, Candidate Verified Exp: {report.get('candidate_exp_years', 0):.1f} yrs)
 - Must-Have Keywords Score: {dims['Must-Have Keywords (40%)']}%
 - Preferred Stack Score: {dims['Preferred Stack (20%)']}%
 - Semantic Role Fit: {dims['Semantic Role Fit (15%)']}%
 - STAR Impact & Metrics: {dims['STAR Impact & Metrics (15%)']}% ({report['parseability_report']['quantification_pct']}% quantified bullets)
 - Parseability: {dims['ATS Parseability (10%)']}%
-- Matched Skills: {', '.join(report['matched_keywords'][:20])}
+- Already Matched Skills ({len(report['matched_keywords'])}): {', '.join(report['matched_keywords'][:20])}
+- Strong Quantified Bullets Already in Document: {json.dumps(strong_b)}
 - Missing Must-Haves: {', '.join(report['missing_must_haves'][:15])}
 - Framing Wins: {json.dumps(report['framing_opportunities'][:8])}
 - Parseability Issues: {json.dumps(report['parseability_report']['parseability_issues'])}
@@ -983,10 +1204,10 @@ CANDIDATE DOCUMENT:
 
 OUTPUT FORMAT (Markdown with these 5 exact headings):
 ### 1. Recruiter 6-Second Scan Verdict
-### 2. ATS Knockout & Keyword Matrix Critique
-### 3. Hiring Manager Architectural & Depth Evaluation
-### 4. Parseability, Formatting & STAR Quantification Audit
-### 5. Exact Section-by-Section Fix Plan (Strictly Grounded — Never Fabricate Employers or Fake Experience)
+### 2. What Already Exists & Is Verified in Your Document (Preserve These!)
+### 3. ATS Knockout & Keyword Matrix Critique
+### 4. Score-Boosting Opportunities (Rephrase Highlighting X & Y OR Gather Real Production STAR Stories — Never Suggest Edits That Lower Score)
+### 5. Section-by-Section Tailoring Action Plan (Strictly Grounded — Never Fabricate Employers or Fake Experience)
 """
         txt, engine = ProATSAuditEngine._request_llm_text(
             system_msg="You are a Pro Enterprise ATS & Hiring Manager Evaluator. Keep markdown headings at ### or #### level and concise.",
@@ -1232,7 +1453,7 @@ OUTPUT FORMAT (Markdown with these 5 exact headings):
                 continue
 
             # 7. Weak verb or unquantified bullet improvement
-            if fid.startswith(("imp-verb", "imp-metric", "unwanted-vague")) and excerpt:
+            if fid.startswith(("imp-verb", "imp-metric", "imp-enrich", "unwanted-vague")) and excerpt:
                 lines = doc.splitlines()
                 for idx, ln in enumerate(lines):
                     if excerpt.lower() in ln.lower():
@@ -1393,17 +1614,21 @@ OUTPUT FORMAT STRICTLY:
         candidate_profile_yaml: Optional[str] = None,
         api_key: Optional[str] = None,
         endpoint: Optional[str] = None,
+        parsed_jd_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Applies user feedback to targeted parts of the document and recalculates the full ATS report."""
+        """Applies user feedback to targeted parts of the document and guarantees score non-regression."""
         before_report = ProATSAuditEngine.evaluate_pro_ats(
             candidate_markdown=candidate_markdown,
             jd_text=jd_text,
             role_title=role_title,
             company_name=company_name,
             candidate_profile_yaml=candidate_profile_yaml,
+            parsed_jd_override=parsed_jd_override,
         )
+        score_before = before_report["overall_score"]
+        before_kw_count = len(before_report.get("matched_keywords") or [])
 
-        # Always apply deterministic baseline first when LLM unavailable or if LLM fails; try LLM if key provided
+        # Try LLM rework first when key exists, but reject if it drops score or loses verified keywords
         updated_md, engine_used, changes_made = ProATSAuditEngine._call_llm_rework(
             candidate_markdown=candidate_markdown,
             jd_text=jd_text,
@@ -1411,26 +1636,69 @@ OUTPUT FORMAT STRICTLY:
             api_key=api_key,
             endpoint=endpoint,
         )
-        if not updated_md:
-            updated_md, det_changes = ProATSAuditEngine._deterministic_targeted_rework(
-                candidate_markdown=candidate_markdown,
-                parsed_jd=before_report["parsed_job_data"],
-                feedback_items=feedback_items,
+        llm_valid = False
+        if updated_md:
+            llm_check = ProATSAuditEngine.evaluate_pro_ats(
+                candidate_markdown=updated_md,
+                jd_text=jd_text,
+                role_title=role_title,
+                company_name=company_name,
+                candidate_profile_yaml=candidate_profile_yaml,
+                parsed_jd_override=parsed_jd_override,
             )
-            engine_used = "Deterministic Surgical Editor"
-            changes_made = det_changes
+            llm_kw_count = len(llm_check.get("matched_keywords") or [])
+            if llm_check["overall_score"] >= score_before and llm_kw_count >= before_kw_count:
+                llm_valid = True
 
-        after_report = ProATSAuditEngine.evaluate_pro_ats(
-            candidate_markdown=updated_md,
-            jd_text=jd_text,
-            role_title=role_title,
-            company_name=company_name,
-            candidate_profile_yaml=candidate_profile_yaml,
-        )
+        if not llm_valid:
+            # Deterministic item-by-item surgical rework with strict non-degrading score guard
+            cur_doc = candidate_markdown
+            cur_report = before_report
+            cur_score = score_before
+            cur_kw_count = before_kw_count
+            accepted_changes: List[str] = []
+
+            for f_item in feedback_items:
+                trial_doc, item_changes = ProATSAuditEngine._deterministic_targeted_rework(
+                    candidate_markdown=cur_doc,
+                    parsed_jd=before_report["parsed_job_data"],
+                    feedback_items=[f_item],
+                )
+                if trial_doc.strip() == cur_doc.strip():
+                    if item_changes:
+                        accepted_changes.extend(item_changes)
+                    continue
+                trial_report = ProATSAuditEngine.evaluate_pro_ats(
+                    candidate_markdown=trial_doc,
+                    jd_text=jd_text,
+                    role_title=role_title,
+                    company_name=company_name,
+                    candidate_profile_yaml=candidate_profile_yaml,
+                    parsed_jd_override=parsed_jd_override,
+                )
+                t_score = trial_report["overall_score"]
+                t_kw = len(trial_report.get("matched_keywords") or [])
+                if t_score >= cur_score and t_kw >= cur_kw_count:
+                    cur_doc = trial_doc
+                    cur_report = trial_report
+                    cur_score = t_score
+                    cur_kw_count = t_kw
+                    accepted_changes.extend(item_changes or [f"Applied '{f_item.get('title', 'ATS fix')}'"])
+                else:
+                    accepted_changes.append(
+                        f"Preserved original text on '{f_item.get('title', 'ATS fix')[:45]}' (prevented score drop {cur_score}% -> {t_score}%)."
+                    )
+
+            updated_md = cur_doc
+            after_report = cur_report
+            engine_used = "Score-Guarded Surgical Editor" if updated_md != candidate_markdown or not changes_made else "Deterministic Surgical Editor"
+            changes_made = accepted_changes
+        else:
+            after_report = llm_check
+
         after_report["ai_pro_review_markdown"] = ProATSAuditEngine._build_deterministic_pro_review(after_report)
         after_report["audit_engine"] = engine_used
 
-        score_before = before_report["overall_score"]
         score_after = after_report["overall_score"]
         score_delta = round(score_after - score_before, 1)
 
@@ -1460,16 +1728,17 @@ OUTPUT FORMAT STRICTLY:
         candidate_profile_yaml: Optional[str] = None,
         api_key: Optional[str] = None,
         endpoint: Optional[str] = None,
+        parsed_jd_override: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """Streams NDJSON progress events for applying user feedback and recalculating the ATS score."""
         def _ev(payload: Dict[str, Any]) -> str:
             return json.dumps(payload) + "\n"
 
         count = len(feedback_items or [])
-        yield _ev({"type": "status", "step": "Targeting Selected ATS Issues", "detail": f"Preparing {count} targeted finding(s) with your verified feedback..."})
+        yield _ev({"type": "status", "step": "Targeting Selected ATS Issues", "detail": f"Preparing {count} targeted finding(s) with non-degrading score guard..."})
         await asyncio.sleep(0.05)
 
-        yield _ev({"type": "status", "step": "Reworking Document Content", "detail": "Applying surgical edits (removing fluff, upgrading impact verbs, adding verified context)..."})
+        yield _ev({"type": "status", "step": "Reworking Document Content", "detail": "Applying score-safe rewrites while protecting all verified keywords and metrics..."})
         result = await asyncio.to_thread(
             ProATSAuditEngine.rework_document_for_feedback,
             candidate_markdown,
@@ -1480,6 +1749,7 @@ OUTPUT FORMAT STRICTLY:
             candidate_profile_yaml,
             api_key,
             endpoint,
+            parsed_jd_override,
         )
 
         delta_sign = "+" if result["score_delta"] >= 0 else ""
@@ -1498,7 +1768,8 @@ OUTPUT FORMAT STRICTLY:
         company_name: str = "",
         candidate_profile_yaml: Optional[str] = None,
         api_key: Optional[str] = None,
-        endpoint: Optional[str] = None
+        endpoint: Optional[str] = None,
+        parsed_jd_override: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """Yields live NDJSON progress events followed by the final Pro ATS Audit report."""
         def _ev(payload: Dict[str, Any]) -> str:
@@ -1515,7 +1786,8 @@ OUTPUT FORMAT STRICTLY:
             jd_text=jd_text,
             role_title=role_title,
             company_name=company_name,
-            candidate_profile_yaml=candidate_profile_yaml
+            candidate_profile_yaml=candidate_profile_yaml,
+            parsed_jd_override=parsed_jd_override,
         )
         f_count = len(report.get("findings", []))
         yield _ev({

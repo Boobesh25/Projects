@@ -302,3 +302,241 @@ def test_background_pro_analysis_start_and_status(monkeypatch):
         assert "ai_pro_review_markdown" in pro_rep
 
 
+def test_work_exp_ignores_education_and_italic_headers_not_bullets():
+    doc_with_edu_and_italics = """# Boobesh S
+**GenAI Engineer** | Agentic AI & Scalable Python Systems
+boobesh@example.com | +91 9876543210 | linkedin.com/in/boobesh
+
+## Professional Summary
+AI/GenAI Software Engineer designing multi-agent workflows and RAG systems.
+
+## Technical Skills
+- Python, FastAPI, LangGraph, PostgreSQL, pgvector, Docker, Azure
+
+## Work Experience
+### **Software Engineer (AI / GenAI)** - **Corent Technology**
+*Chennai, India | January 2023 - Present*
+*Python Backend & AI Engineering Team*
+*Role: Core Engineer Driving Architecture & Implementation*
+- **Multi-Agent Orchestration:** Architected a 2-tier agent orchestration system using Google ADK and FastAPI.
+- **RAG Retrieval Pipeline:** Built semantic search with PostgreSQL pgvector and embeddings.
+
+## Education
+- B.Sc Computer Science, Mar Gregorios College (2019 - 2022)
+"""
+    rep = ProATSAuditEngine.evaluate_pro_ats(
+        candidate_markdown=doc_with_edu_and_italics,
+        jd_text=SAMPLE_JD,
+        role_title="Senior AI Platform Engineer",
+        company_name="PwC India",
+        candidate_profile_yaml="candidate:\n  name: Boobesh S\n  experience_years: 7.0\n",
+    )
+    # Authentic tenure from Jan 2023 - Present must be ~3.9 yrs, NOT 7.0 from B.Sc 2019-2022
+    assert 3.5 <= rep["candidate_exp_years"] <= 4.5
+    findings = rep["findings"]
+    excerpts = [f["excerpt"] for f in findings]
+    assert not any("January 2023 - Present" in ex for ex in excerpts)
+    assert not any("Python Backend & AI Engineering Team" in ex for ex in excerpts)
+    assert not any("Role: Core Engineer" in ex for ex in excerpts)
+
+    # Distinct bullets should get unique recommendations (not copy-pasted boilerplate)
+    imp_recs = [f["recommendation"] for f in findings if f["category"] == "improvable" and f["id"].startswith("imp-metric")]
+    if len(imp_recs) >= 2:
+        assert imp_recs[0] != imp_recs[1]
+
+
+def test_daily_cached_analysis_and_new_jobs_detection(monkeypatch):
+    import asyncio
+    import time
+    from core.company_crawler import CompanyService
+    from core.db_engine import get_session_factory
+    from core.db_models import CompanyJob
+
+    seeded_ids = []
+
+    async def seed_job(job_code: str, title: str):
+        session_factory = get_session_factory()
+        async with session_factory() as s:
+            existing = (await s.execute(
+                __import__("sqlalchemy").select(CompanyJob).where(CompanyJob.job_id == job_code)
+            )).scalar_one_or_none()
+            if not existing:
+                obj = CompanyJob(
+                    job_id=job_code,
+                    company_name="Nexus Cloud Corp",
+                    company_group="AI_Startup",
+                    title=title,
+                    location="Bengaluru, India",
+                    work_mode="Hybrid",
+                    min_exp=3.0,
+                    max_exp=6.0,
+                    must_have_skills=["Python", "FastAPI", "Kubernetes"],
+                    nice_to_have_skills=["Terraform"],
+                    skills_required=["Python", "FastAPI", "Kubernetes", "Terraform"],
+                    raw_description=SAMPLE_JD,
+                    source_channel="Career Page (Universal)",
+                    url=f"https://careers.nexuscloud.example/jobs/{job_code}",
+                    is_active=True,
+                )
+                s.add(obj)
+                await s.commit()
+                await s.refresh(obj)
+                return obj
+            return existing
+
+    async def fake_sync_daily_jobs(session, candidate_domain=None):
+        rows = (await session.execute(
+            __import__("sqlalchemy").select(CompanyJob).where(CompanyJob.is_active == True)
+        )).scalars().all()
+        return list(rows)
+
+    monkeypatch.setattr(CompanyService, "sync_daily_jobs", fake_sync_daily_jobs)
+
+    with TestClient(app) as client:
+        asyncio.run(seed_job("CACHE-JOB-1", "Senior AI Platform Engineer"))
+        login_res = client.post("/api/auth/dev-login", json={"email": "boobesh2509@gmail.com"})
+        assert login_res.status_code == 200
+        headers = {"Authorization": f"Bearer {login_res.json()['token']}"}
+
+        # Saving profile invalidates any stale cache for this user
+        save_res = client.post(
+            "/api/profile/save",
+            json={
+                "profile_yaml": "candidate:\n  name: Cache Tester\n  professional_title: Senior GenAI Engineer\n  experience_years: 4.5\nverified_skills:\n  - python\n  - fastapi\n  - kubernetes\n",
+                "candidate_name": "Cache Tester",
+                "professional_title": "Senior GenAI Engineer",
+                "experience_years": 4.5,
+                "verified_skills": ["python", "fastapi", "kubernetes"],
+            },
+            headers=headers,
+        )
+        assert save_res.status_code in (200, 201)
+
+        # Before first run, cached endpoint shows evaluated_today=False
+        pre_cache = client.get("/api/analyze/cached?include_results=true", headers=headers)
+        assert pre_cache.status_code == 200
+        assert pre_cache.json()["evaluated_today"] is False
+
+        # First run populates daily cache
+        start1 = client.post(
+            "/api/analyze/start",
+            json={"selected_group": "All", "selected_channel": "All", "force": False},
+            headers=headers,
+        )
+        assert start1.status_code == 202
+        assert start1.json()["status"] == "RUNNING"
+
+        for _ in range(30):
+            st_res = client.get("/api/analyze/status?since_index=0", headers=headers)
+            if st_res.json().get("status") == "COMPLETED":
+                break
+            time.sleep(0.1)
+
+        cached1 = client.get("/api/analyze/cached?include_results=true", headers=headers)
+        assert cached1.status_code == 200
+        c1 = cached1.json()
+        assert c1["evaluated_today"] is True
+        assert c1["has_cached_results"] is True
+        assert c1["new_jobs_available"] is False
+        assert c1["new_jobs_count"] == 0
+        assert isinstance(c1["results"], dict)
+
+        # Second automatic start within 24h returns COMPLETED & cached=True without re-running
+        start2 = client.post(
+            "/api/analyze/start",
+            json={"selected_group": "All", "selected_channel": "All", "force": False},
+            headers=headers,
+        )
+        assert start2.status_code == 202
+        assert start2.json()["status"] == "COMPLETED"
+        assert start2.json().get("cached") is True
+
+        # Adding a new synced job triggers new_jobs_available=True without auto-running
+        asyncio.run(seed_job("CACHE-JOB-2", "Staff GenAI Architect"))
+        cached2 = client.get("/api/analyze/cached?include_results=false", headers=headers)
+        assert cached2.status_code == 200
+        c2 = cached2.json()
+        assert c2["evaluated_today"] is True
+        assert c2["new_jobs_available"] is True
+        assert c2["new_jobs_count"] >= 1
+        assert c2["results"] is None
+
+        # Explicit Re-evaluate (force=True) triggers a fresh RUNNING task
+        start_force = client.post(
+            "/api/analyze/start",
+            json={"selected_group": "All", "selected_channel": "All", "force": True},
+            headers=headers,
+        )
+        assert start_force.status_code == 202
+        assert start_force.json()["status"] == "RUNNING"
+        for _ in range(30):
+            if client.get("/api/analyze/status?since_index=0", headers=headers).json().get("status") == "COMPLETED":
+                break
+            time.sleep(0.1)
+
+
+def test_score_guard_already_present_and_chat_prompts(monkeypatch):
+    from core.chat_agent_service import GeneralAgent
+
+    report = ProATSAuditEngine.evaluate_pro_ats(
+        candidate_markdown=SAMPLE_DOC_MD,
+        jd_text=SAMPLE_JD,
+        role_title="Senior AI Platform Engineer",
+        company_name="Nexus Cloud Corp",
+    )
+    already = report.get("already_present")
+    assert isinstance(already, dict)
+    assert len(already["matched_must_haves"]) >= 3
+    assert len(already["strong_bullets"]) >= 1
+    assert "Email" in already["contact_detected"]
+    assert len(already["sections_detected"]) >= 3
+
+    findings = report.get("findings") or []
+    for f in findings:
+        assert str(f.get("suggested_default", "")).lower() != "remove"
+        assert f.get("rephrase_prompt")
+        assert f.get("star_gather_prompt")
+
+    # Simulate an LLM rework trying to strip keywords and reduce ATS score
+    def bad_llm_rework(*args, **kwargs):
+        degraded_doc = "# Arjun Mehta\nSummary\nSoftware engineer.\n"
+        return degraded_doc, "Fake Bad LLM", ["Stripped everything"]
+
+    monkeypatch.setattr(ProATSAuditEngine, "_call_llm_rework", bad_llm_rework)
+
+    safe_items = [
+        {
+            "id": f["id"],
+            "category": f["category"],
+            "section": f.get("section", ""),
+            "title": f.get("title", ""),
+            "excerpt": f.get("excerpt", ""),
+            "user_feedback": f.get("suggested_default") or "Apply score-safe upgrade",
+            "action": "apply",
+        }
+        for f in findings
+        if f.get("category") in ("unwanted", "improvable")
+    ] or [{"id": "imp-dummy", "category": "improvable", "user_feedback": "Apply safe polish", "action": "apply"}]
+
+    rework_res = ProATSAuditEngine.rework_document_for_feedback(
+        candidate_markdown=SAMPLE_DOC_MD,
+        jd_text=SAMPLE_JD,
+        feedback_items=safe_items,
+        role_title="Senior AI Platform Engineer",
+        company_name="Nexus Cloud Corp",
+        parsed_jd_override=report["parsed_job_data"],
+    )
+    assert rework_res["score_after"] >= rework_res["score_before"]
+    assert rework_res["score_delta"] >= 0.0
+    assert "FastAPI" in rework_res["updated_markdown"]
+
+    # Chat classifier routes STAR discovery interview cleanly, then user's answer to Document Editor
+    star_prompt = findings[0]["star_gather_prompt"]
+    assert GeneralAgent.classify_task(star_prompt, []) == "STAR_COACH"
+    follow_hist = [{"role": "assistant", "content": "Share the production issue, what system you owned, and measurable outcome for a STAR bullet."}]
+    assert GeneralAgent.classify_task("Resolved Redis lock contention under peak load reducing p99 latency 42%", follow_hist) == "DOCUMENT_EDITOR"
+
+
+
+
+

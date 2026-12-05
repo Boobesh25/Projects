@@ -50,6 +50,28 @@ class GeneralAgent:
     def classify_task(user_msg: str, history: List[Dict[str, str]]) -> str:
         low = user_msg.strip().lower()
 
+        # 0. STAR Coaching / Production Story Interview triggers (must ask user BEFORE editing)
+        star_interview_patterns = [
+            r"interview\s+me\s+before",
+            r"ask\s+me\s+(?:\d+\s+)?(?:quick|targeted|specific)?\s*questions",
+            r"wait\s+for\s+my\s+answer",
+            r"gather\s+(?:a\s+)?star",
+        ]
+        for pat in star_interview_patterns:
+            if re.search(pat, low):
+                return "STAR_COACH"
+
+        # If user is answering a prior STAR Coach question in chat -> route to Editor
+        if history:
+            last_assistant = ""
+            for h in reversed(history):
+                if h.get("role") == "assistant":
+                    last_assistant = h.get("content", "").lower()
+                    break
+            if "production issue" in last_assistant and ("system" in last_assistant or "outcome" in last_assistant or "star" in last_assistant):
+                if len(low.split()) >= 4:
+                    return "DOCUMENT_EDITOR"
+
         # 1. Document Editor triggers (Explicit edits or confirming suggested actions)
         editor_patterns = [
             r"^(?:please\s+)?(?:add|include|insert|append|put)\s+",
@@ -377,6 +399,31 @@ class EditorAgent:
         yield f"<<<UPDATED_DOCUMENT>>>\n{updated_doc}\n<<<END_UPDATED_DOCUMENT>>>"
 
 
+    @staticmethod
+    async def run_star_coach_stream(
+        user_msg: str,
+        history: List[Dict[str, str]],
+        job_data: Dict[str, Any],
+        existing_markdown: str
+    ) -> AsyncGenerator[str, None]:
+        """Interviews the candidate to gather genuine production STAR evidence before crafting a bullet."""
+        company = job_data.get("company_name") or job_data.get("company") or "Target Employer"
+        title = job_data.get("title", "Target Position")
+        req_skills = job_data.get("skills_required") or job_data.get("tech_stack") or []
+        focus_stack = ", ".join(req_skills[:4]) if req_skills else "core production architecture"
+
+        yield f"### STAR Evidence Discovery — {title} @ {company}\n\n"
+        await asyncio.sleep(0.02)
+        yield (
+            f"Before updating this tailored working copy (your base uploaded document remains untouched), "
+            f"share your real engineering experience around **{focus_stack}** by answering these 3 quick questions:\n\n"
+            f"1. **Situation / Production Issue**: What real incident, bottleneck, scale challenge, or reliability issue did your system face?\n"
+            f"2. **Task & Action (Systems Owned)**: Which service, pipeline, cloud/AI component did you own, and what concrete fix/architecture did you build?\n"
+            f"3. **Measurable Result**: What quantifiable outcome changed (latency, throughput, error rate, uptime, cost, accuracy)?\n\n"
+            f"Reply right here with those details — I will frame them into a crisp, score-boosting **STAR-pattern bullet** and update this tailored draft immediately."
+        )
+
+
 # =============================================================================
 # 4. CONSULTATION AGENT: REQUISITION & INTERVIEW INTELLIGENCE
 # =============================================================================
@@ -434,7 +481,9 @@ async def generate_chat_stream(
     ats_report = job_data.get("ats_report") or {}
 
     task_hint = GeneralAgent.classify_task(message, history)
-    if task_hint == "DOCUMENT_EDITOR":
+    if task_hint == "STAR_COACH":
+        yield "> *[STAR Story Coach]* Preparing targeted production discovery questions before editing...\n\n"
+    elif task_hint == "DOCUMENT_EDITOR":
         yield "> *[Editor Agent]* Preparing surgical document modifications while preserving authentic experience...\n\n"
     elif task_hint == "ATS_AUDIT":
         yield "> *[Pro ATS Agent]* Auditing knockout gates, keyword coverage, STAR metrics & parseability...\n\n"
@@ -478,8 +527,10 @@ CANDIDATE'S AUTHENTIC CURRENT DOCUMENT (MARKDOWN):
 {existing_markdown[:6000]}
 
 STRICT OPERATIONAL RULES:
-- If the user asks why the score is {score_val}%, or asks for ATS critique/feedback, ACT AS THE PRO ATS AGENT and give concrete, section-by-section evidence referencing the exact JD and candidate bullets.
-- If the user asks to alter, rewrite, add a skill, tune summary, or optimize the document, ACT AS THE EDITOR AGENT and emit the complete updated markdown inside <<<UPDATED_DOCUMENT>>> tags.
+- Never fabricate companies, roles, dates, degrees, metrics, or unverified skills. Notice all edits only modify this job-specific working draft — NEVER claim to overwrite the candidate's base uploaded document.
+- If the user asks to **interview them / ask questions / gather a STAR production story** before editing, DO NOT emit `<<<UPDATED_DOCUMENT>>>` yet! Ask 3 concise, targeted questions (1. Production Issue/Bottleneck, 2. System/Ownership & Solution, 3. Quantified Outcome/Metric) and wait for their reply.
+- Once the user replies with their real production issue/system/metric, OR asks you to rephrase an existing sentence highlighting X and Y, ACT AS THE EDITOR AGENT, craft a crisp STAR-pattern upgrade without dropping any existing verified keywords or metrics (strictly ensuring ATS score never decreases), and emit the full updated markdown inside `<<<UPDATED_DOCUMENT>>>` tags.
+- If the user asks why the score is {score_val}%, or asks for ATS critique/feedback, ACT AS THE PRO ATS AGENT and give concrete, section-by-section evidence showing what already exists in their document alongside actionable score-gaining improvements.
 - Maintain seamless conversational continuity with prior turns.
 """
         is_groq = effective_key.startswith("gsk_") or (endpoint and "groq" in endpoint.lower())
@@ -561,8 +612,12 @@ STRICT OPERATIONAL RULES:
             except Exception:
                 pass  # Fall through to local multi-agent system
 
-    # 2. Local Multi-Agent Dispatcher (GeneralAgent classifies -> routes to ATSAgent or EditorAgent)
-    if task_hint == "ATS_AUDIT":
+    # 2. Local Multi-Agent Dispatcher (GeneralAgent classifies -> routes to STAR Coach, ATSAgent, or EditorAgent)
+    if task_hint == "STAR_COACH":
+        async for chunk in EditorAgent.run_star_coach_stream(message, history, job_data, existing_markdown):
+            yield chunk
+
+    elif task_hint == "ATS_AUDIT":
         async for chunk in ATSAgent.run_ats_audit_stream(message, history, job_data, existing_markdown):
             yield chunk
 

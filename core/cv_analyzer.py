@@ -19,6 +19,7 @@ import io
 import os
 import re
 import yaml
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Tuple, List, Optional
 import pypdf
@@ -130,8 +131,9 @@ class DocumentProfileAnalyzer:
 
         for line in lines:
             trimmed = line.strip()
-            # Clean leading markdown headers e.g. "## Education" -> "Education"
-            clean_line = re.sub(r"^#+\s*", "", trimmed).strip()
+            # Clean leading markdown headers and emphasis e.g. "## **Education**" -> "Education"
+            clean_line = re.sub(r"^[#*_\s]+", "", trimmed)
+            clean_line = re.sub(r"[*_:\s]+$", "", clean_line)
             matched_sec = None
             if clean_line and len(clean_line) < 60:
                 for sec_name, pattern in section_patterns:
@@ -146,6 +148,76 @@ class DocumentProfileAnalyzer:
                 sections[current_section].append(line)
 
         return {k: "\n".join(v).strip() for k, v in sections.items()}
+
+    @classmethod
+    def compute_work_experience_years(cls, doc_or_exp_text: str) -> Optional[float]:
+        """
+        Calculates authentic total work experience years strictly from Work Experience sections,
+        excluding Education dates (e.g. B.Sc / M.Sc / B.Tech) so college graduation years never inflate tenure.
+        """
+        if not (doc_or_exp_text or "").strip():
+            return None
+
+        sections = cls._split_into_sections(doc_or_exp_text)
+        target_text = sections.get("experience", "").strip()
+        if not target_text:
+            # If caller passed an experience-only block already, use non-education lines
+            target_text = "\n".join(
+                ln for ln in doc_or_exp_text.splitlines()
+                if not re.search(r"\b(?:b\.sc|m\.sc|b\.tech|m\.tech|b\.e\b|bachelor|master|university|college|correspondance|cgpa|gpa|diploma|high\s*school)\b", ln, re.I)
+            )
+
+        month_map = {
+            "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+            "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+            "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+            "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12
+        }
+        month_re = r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)\.?"
+        range_re = re.compile(
+            rf"(?:({month_re})\s+)?(20\d\d|199\d)\s*[-–—to]+\s*(?:(present|current|now)|(?:({month_re})\s+)?(20\d\d))",
+            re.IGNORECASE
+        )
+
+        now = datetime.now()
+        now_ym = now.year * 12 + now.month
+        edu_noise = re.compile(r"\b(?:b\.sc|m\.sc|b\.tech|m\.tech|b\.e\b|bachelor|master|university|college|correspondance|cgpa|gpa|school|diploma)\b", re.I)
+
+        intervals: List[Tuple[int, int]] = []
+        lines = target_text.splitlines()
+        for idx, ln in enumerate(lines):
+            ctx = ln + (" " + lines[idx - 1] if idx > 0 else "")
+            if edu_noise.search(ctx):
+                continue
+            for m in range_re.finditer(ln):
+                s_mon_s, s_yr_s, pres, e_mon_s, e_yr_s = m.groups()
+                s_yr = int(s_yr_s)
+                s_mon = month_map.get((s_mon_s or "").rstrip(".").lower(), 1)
+                start_ym = s_yr * 12 + s_mon
+                if pres:
+                    end_ym = now_ym
+                else:
+                    e_yr = int(e_yr_s)
+                    e_mon = month_map.get((e_mon_s or "").rstrip(".").lower(), 12)
+                    end_ym = min(now_ym, e_yr * 12 + e_mon)
+                if start_ym <= end_ym <= now_ym + 12:
+                    intervals.append((start_ym, end_ym))
+
+        if not intervals:
+            return None
+
+        # Merge overlapping employment intervals to avoid double counting
+        intervals.sort()
+        merged: List[Tuple[int, int]] = [intervals[0]]
+        for s_ym, e_ym in intervals[1:]:
+            prev_s, prev_e = merged[-1]
+            if s_ym <= prev_e:
+                merged[-1] = (prev_s, max(prev_e, e_ym))
+            else:
+                merged.append((s_ym, e_ym))
+
+        total_months = sum((e - s + 1) for s, e in merged)
+        return max(0.5, round(total_months / 12.0, 1))
 
     @classmethod
     def _deterministic_parse(cls, text: str, default_name: str) -> Dict[str, Any]:
@@ -228,24 +300,14 @@ class DocumentProfileAnalyzer:
                 break
 
         # ---------------------------------------------------------------------
-        # 4. Experience Years
+        # 4. Experience Years (Strictly from Work Experience, never Education)
         # ---------------------------------------------------------------------
-        year_ranges = re.findall(r"\b(20\d\d)\s*[-–—to]+\s*(20\d\d|present|current)\b", text, re.IGNORECASE)
-        exp_years = 0.0
-        if year_ranges:
-            current_yr = 2026
-            earliest = 2026
-            for start_yr_str, end_yr_str in year_ranges:
-                try:
-                    s_yr = int(start_yr_str)
-                    if 1990 < s_yr < earliest:
-                        earliest = s_yr
-                except Exception:
-                    pass
-            if earliest < current_yr:
-                exp_years = float(current_yr - earliest)
-        if exp_years == 0.0:
-            exp_m = re.search(r"(\d+(\.\d+)?)\+?\s*years?", text, re.IGNORECASE)
+        exp_source_text = experience_text_raw or ""
+        computed_exp = cls.compute_work_experience_years(exp_source_text if exp_source_text else text)
+        if computed_exp is not None:
+            exp_years = computed_exp
+        else:
+            exp_m = re.search(r"(\d+(?:\.\d+)?)\+?\s*years?\s+(?:of\s+)?experience", text, re.IGNORECASE)
             exp_years = float(exp_m.group(1)) if exp_m else 3.0
 
         # ---------------------------------------------------------------------
@@ -430,14 +492,19 @@ class DocumentProfileAnalyzer:
                 continue
 
             dm = date_pattern.search(trimmed)
-            # Check if this line contains a date range
+            # Check if this line contains a date range (skip academic/education degrees)
+            prev_raw = lines[idx - 1].strip() if idx > 0 else ""
+            if dm and re.search(r"\b(?:b\.sc|m\.sc|b\.tech|m\.tech|b\.e\b|bachelor|master|university|college|correspondance|school|diploma)\b", f"{trimmed} {prev_raw}", re.I):
+                continue
             if dm:
                 period_str = dm.group(0).strip()
-                remaining_on_line = date_pattern.sub("", trimmed).strip(" |-,•\t")
+                remaining_on_line = date_pattern.sub("", trimmed).strip(" |-,•*\t_")
 
                 # Look at previous line for company/role
-                prev_line = lines[idx - 1].strip() if idx > 0 else ""
-                prev_clean = re.sub(r"^#+\s*", "", prev_line).strip(" |-,•")
+                prev_line = prev_raw
+                prev_clean = re.sub(r"^[#*_\s]+", "", prev_line)
+                prev_clean = re.sub(r"[*_|\-,•\s]+$", "", prev_clean)
+                prev_clean = re.sub(r"\*{1,2}", "", prev_clean).strip()
 
                 comp_name = ""
                 role_name = default_title

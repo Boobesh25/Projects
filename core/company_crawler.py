@@ -1371,19 +1371,45 @@ class CompanyService:
             dims = pro_rep.get("dimension_scores", {})
             framing_opps = pro_rep.get("framing_opportunities", [])
 
+            matched_list = pro_rep.get("matched_keywords", [])
+            imp_findings = [f for f in (pro_rep.get("findings") or []) if f.get("category") == "improvable"]
+            unw_findings = [f for f in (pro_rep.get("findings") or []) if f.get("category") == "unwanted"]
+
             if framing_opps:
                 top_f = framing_opps[0]
-                tip = f"Reframe '{top_f['candidate_skill']}' explicitly as '{top_f['jd_skill']}' + highlight metrics."
+                tip = f"Reframe '{top_f['candidate_skill']}' as '{top_f['jd_skill']}' for {job.company_name}; highlight {matched_list[0] if matched_list else 'core'} impact."
             elif m_missing:
-                tip = f"Address must-have gap(s): {', '.join(m_missing[:3])} in Core Skills or STAR bullets."
+                tip = f"Add verified {', '.join(m_missing[:2])} context to skills & bullets targeting {job.company_name}'s {job_dom} stack."
+            elif n_missing:
+                tip = f"Stand out at {job.company_name}: weave in preferred {', '.join(n_missing[:2])} + tighten STAR metrics."
+            elif imp_findings:
+                tip = f"Tailor summary to '{job_title[:36]}' & {imp_findings[0].get('title', 'quantify key outcomes')}."
             else:
-                tip = f"Strong {pro_score}% Pro ATS alignment for {job.company_name}; ready to tailor & apply."
+                tip = f"{pro_score}% ATS match at {job.company_name} — emphasize {(', '.join(matched_list[:3]) or job_dom)} results before submitting."
 
-            action_plan = [
-                f"{g['gate']} [{g['status']}]: {g['detail']}" for g in ko_checks
-            ]
-            for f_item in (pro_rep.get("findings") or [])[:3]:
-                action_plan.append(f"[{f_item.get('severity', 'High')}] {f_item.get('title')}")
+            action_plan: List[str] = []
+            for g in ko_checks:
+                if g.get("status") != "PASS":
+                    action_plan.append(f"{g['gate']} [{g['status']}]: {g['detail']}")
+            if framing_opps:
+                f0 = framing_opps[0]
+                action_plan.append(f"Framing Quick Win: Spell out '{f0['jd_skill']}' alongside '{f0['candidate_skill']}' for exact ATS string matching.")
+            if m_missing:
+                action_plan.append(f"Mandatory Gap Fix: Add genuine project proof for {', '.join(m_missing[:3])} if applicable to your background.")
+            if n_missing:
+                action_plan.append(f"Competitive Edge: Highlight adjacent exposure to preferred stack ({', '.join(n_missing[:3])}).")
+
+            seen_titles: set = set()
+            for f_item in imp_findings + unw_findings:
+                f_title = (f_item.get("title") or "").strip()
+                f_rec = (f_item.get("recommendation") or "").strip()
+                if f_title and f_title not in seen_titles:
+                    seen_titles.add(f_title)
+                    action_plan.append(f"{f_title}: {f_rec}" if f_rec else f_title)
+                if len(action_plan) >= 5:
+                    break
+            if not action_plan:
+                action_plan.append(f"All knockout gates passed ({pro_score}% Pro ATS). Tailor headline metrics specifically for {job.company_name}.")
 
             compact_findings = [
                 {
