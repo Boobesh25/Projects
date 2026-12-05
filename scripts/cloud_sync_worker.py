@@ -1687,14 +1687,32 @@ def persist_jobs(jobs):
     now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
     now_d = now_dt.date()
 
+    try:
+        from core.jd_formatter import JobDescriptionFormatter
+    except ImportError:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from core.jd_formatter import JobDescriptionFormatter
+
     rows = []
     for j in deduped:
         title_cand = sanitize_str(j.get("title", ""))
         url_cand = sanitize_str(j.get("url", ""))
+        comp_cand = sanitize_str(j.get("company_name", ""))
+        job_code = sanitize_str(j.get("job_id", f"J-{abs(hash(url_cand)) % 10000000}"))
+
+        if not comp_cand or job_code.startswith("OPP-") or job_code == "NO-ROLE-FOUND":
+            continue
 
         # Strict Technical and Title verification
         is_tech, tech_reason = is_valid_tech_title(title_cand, url_cand)
         if not is_tech:
+            continue
+
+        # Strict Authentic JD & Zero-Junk Noise Validation before DB persistence
+        ok_jd, clean_jd_text, _ = JobDescriptionFormatter.validate_authentic_jd(
+            j.get("raw_description", ""), title_cand, comp_cand
+        )
+        if not ok_jd:
             continue
 
         min_e = j.get("min_exp")
@@ -1705,12 +1723,12 @@ def persist_jobs(jobs):
         n_skills = j.get("nice_to_have_skills") or []
         all_skills = j.get("skills") or []
         if not m_skills and not n_skills:
-            m_skills, n_skills, all_skills = segregate_skills(title_cand, j.get("raw_description", ""), all_skills)
+            m_skills, n_skills, all_skills = segregate_skills(title_cand, clean_jd_text, all_skills)
 
         rows.append((
             str(uuid.uuid4()),
-            sanitize_str(j.get("job_id", f"J-{abs(hash(url_cand)) % 10000000}")),
-            sanitize_str(j["company_name"]),
+            job_code,
+            comp_cand,
             "MNC",
             sanitize_str(j.get("source_channel", "Career Page (Custom)")),
             title_cand,
@@ -1723,7 +1741,7 @@ def persist_jobs(jobs):
             json.dumps(all_skills),
             json.dumps(m_skills),
             json.dumps(n_skills),
-            cap_description(sanitize_str(j.get("raw_description", "")), 15000),
+            cap_description(clean_jd_text, 15000),
             now_dt,
             True,
             now_d,

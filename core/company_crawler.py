@@ -974,6 +974,8 @@ class CompanyService:
         # Fetch all active jobs stored in database (defer raw_description when only metadata is needed)
         stmt = select(CompanyJob).where(
             CompanyJob.is_active == True,
+            ~CompanyJob.job_id.like("OPP-%"),
+            CompanyJob.job_id != "NO-ROLE-FOUND",
             ~CompanyJob.title.ilike("Opportunity at%"),
             ~CompanyJob.title.ilike("Technical Opportunity at%"),
             ~CompanyJob.title.ilike("%?%"),
@@ -988,167 +990,56 @@ class CompanyService:
         if len(cached_jobs) > 0:
             return cached_jobs
 
-        seen_companies = set(j.company_name.strip().lower() for j in cached_jobs)
         new_jobs: List[CompanyJob] = list(cached_jobs)
         added_count = 0
+        seen_req_keys = set()
 
-        seen_req_keys = set(
-            ((j.company_name or "").strip().lower(), str(j.job_id or "").strip())
-            for j in cached_jobs
-        )
+        from core.jd_formatter import JobDescriptionFormatter
 
-        # 2. Dynamic Live Feeds Ingestion across LinkedIn, Naukri & Open Career Boards
-        # A) LinkedIn Live Ingestion
-        try:
-            search_kw = "cloud devops" if candidate_domain == "Cloud & DevOps" else "python genai"
-            li_postings = JobDiscoveryEngine.fetch_from_linkedin(keywords=search_kw, location="India", limit=12)
-            for p in li_postings:
-                c_name = p.company.strip()
-                req_k = (c_name.lower(), str(p.job_id).strip())
-                if req_k in seen_req_keys:
-                    continue
-                seen_req_keys.add(req_k)
-                seen_companies.add(c_name.lower())
+        # 2. Live Feeds Ingestion only when DB is empty (strictly validated; zero OPP-* dummy jobs)
+        for fetch_fn, chan_label in (
+            (lambda kw: JobDiscoveryEngine.fetch_from_linkedin(keywords=kw, location="India", limit=12), "LinkedIn"),
+            (lambda kw: JobDiscoveryEngine.fetch_from_naukri(keywords=kw, location="India", limit=10), "Naukri"),
+        ):
+            try:
+                search_kw = "cloud devops" if candidate_domain == "Cloud & DevOps" else "python genai"
+                postings = fetch_fn(search_kw)
+                for p in postings:
+                    c_name = (p.company or "").strip()
+                    if not c_name:
+                        continue
+                    req_k = (c_name.lower(), str(p.job_id).strip())
+                    if req_k in seen_req_keys:
+                        continue
+                    ok_jd, clean_jd, _ = JobDescriptionFormatter.validate_authentic_jd(
+                        p.raw_markdown or "", p.title, c_name
+                    )
+                    if not ok_jd:
+                        continue
+                    seen_req_keys.add(req_k)
+                    job_rec = CompanyJob(
+                        job_id=p.job_id or f"{chan_label[:2].upper()}-{abs(hash(p.url)) % 10000000}",
+                        company_name=c_name,
+                        company_group="MNC" if any(k in c_name.lower() for k in ["accenture", "amazon", "canonical", "infosys", "eli lilly", "fis"]) else "AI_Startup",
+                        source_channel=chan_label,
+                        title=p.title,
+                        location=p.location,
+                        work_mode="Hybrid" if "india" in (p.location or "").lower() else "Remote",
+                        experience_text=f"{int(getattr(p, 'min_experience_years', None) or 2)} - {int(getattr(p, 'max_experience_years', None) or 5)} Years",
+                        min_exp=getattr(p, "min_experience_years", None) or 2.0,
+                        max_exp=getattr(p, "max_experience_years", None) or 5.0,
+                        url=p.url,
+                        skills_required=p.tech_stack or ["python", "genai"],
+                        raw_description=clean_jd[:15000],
+                        fetched_date=today
+                    )
+                    session.add(job_rec)
+                    new_jobs.append(job_rec)
+                    added_count += 1
+            except Exception:
+                pass
 
-                from core.jd_formatter import JobDescriptionFormatter
-                full_li_jd = JobDescriptionFormatter.get_full_job_description({
-                    "company_name": c_name,
-                    "title": p.title,
-                    "location": p.location,
-                    "work_mode": "Hybrid" if "india" in p.location.lower() else "Remote",
-                    "experience_text": "2 - 5 Years",
-                    "source_channel": "LinkedIn",
-                    "job_id": p.job_id or f"LI-{abs(hash(p.url)) % 10000000}",
-                    "skills_required": p.tech_stack or ["python", "genai"],
-                    "raw_description": p.raw_markdown or p.title,
-                })
-
-                job_rec = CompanyJob(
-                    job_id=p.job_id or f"LI-{abs(hash(p.url)) % 10000000}",
-                    company_name=c_name,
-                    company_group="MNC" if any(k in c_name.lower() for k in ["accenture", "amazon", "canonical", "infosys", "eli lilly", "fis"]) else "AI_Startup",
-                    source_channel="LinkedIn",
-                    title=p.title,
-                    location=p.location,
-                    work_mode="Hybrid" if "india" in p.location.lower() else "Remote",
-                    experience_text="2 - 5 Years",
-                    min_exp=2.0,
-                    max_exp=5.0,
-                    url=p.url,
-                    skills_required=p.tech_stack or ["python", "genai"],
-                    raw_description=full_li_jd,
-                    fetched_date=today
-                )
-                session.add(job_rec)
-                new_jobs.append(job_rec)
-        except Exception:
-            pass
-
-        # B) Naukri Live Ingestion
-        try:
-            search_kw = "cloud devops" if candidate_domain == "Cloud & DevOps" else "python genai"
-            nk_postings = JobDiscoveryEngine.fetch_from_naukri(keywords=search_kw, location="India", limit=10)
-            for p in nk_postings:
-                c_name = p.company.strip()
-                req_k = (c_name.lower(), str(p.job_id).strip())
-                if req_k in seen_req_keys:
-                    continue
-                seen_req_keys.add(req_k)
-                seen_companies.add(c_name.lower())
-
-                from core.jd_formatter import JobDescriptionFormatter
-                full_nk_jd = JobDescriptionFormatter.get_full_job_description({
-                    "company_name": c_name,
-                    "title": p.title,
-                    "location": p.location,
-                    "work_mode": "Hybrid",
-                    "experience_text": f"{int(p.min_experience_years or 2)} - {int(p.max_experience_years or 5)} Years",
-                    "source_channel": "Naukri",
-                    "job_id": p.job_id,
-                    "skills_required": p.tech_stack or ["python", "genai"],
-                    "raw_description": p.raw_markdown or p.title,
-                })
-
-                job_rec = CompanyJob(
-                    job_id=p.job_id,
-                    company_name=c_name,
-                    company_group="MNC",
-                    source_channel="Naukri",
-                    title=p.title,
-                    location=p.location,
-                    work_mode="Hybrid",
-                    experience_text=f"{int(p.min_experience_years or 2)} - {int(p.max_experience_years or 5)} Years",
-                    min_exp=p.min_experience_years or 2.0,
-                    max_exp=p.max_experience_years or 5.0,
-                    url=p.url,
-                    skills_required=p.tech_stack or ["python", "genai"],
-                    raw_description=full_nk_jd,
-                    fetched_date=today
-                )
-                session.add(job_rec)
-                new_jobs.append(job_rec)
-        except Exception:
-            pass
-
-        # 3. Dynamic Multi-Channel Opportunities across Global Catalog
-        domain_skills_map = {
-            "Cloud DevOps": ["aws", "azure", "docker", "kubernetes", "ci/cd", "terraform", "linux", "jenkins", "python"],
-            "AI Machine Learning": ["python", "machine learning", "deep learning", "pytorch", "tensorflow", "rag", "fastapi", "docker"],
-            "Generative AI": ["python", "langchain", "rag", "vector dbs", "llm", "fastapi", "openai", "docker"],
-            "Data Engineering": ["python", "sql", "spark", "kafka", "etl", "snowflake", "databricks", "aws"],
-            "Full Stack": ["react", "typescript", "node.js", "python", "rest apis", "postgresql", "docker"]
-        }
-        active_domain = "Cloud DevOps"
-        for dk in domain_skills_map:
-            if dk.lower() in (candidate_domain or "").lower():
-                active_domain = dk
-                break
-        target_skills = domain_skills_map.get(active_domain, domain_skills_map["Cloud DevOps"])
-
-        channels_cycle = ["Career Page", "LinkedIn", "Naukri"]
-        c_idx = 0
-        for grp, comp_list in cls.COMPANY_REGISTRY.items():
-            for comp in comp_list:
-                comp_clean = comp.strip()
-                if comp_clean.lower() in seen_companies:
-                    continue
-                seen_companies.add(comp_clean.lower())
-
-                chan = channels_cycle[c_idx % len(channels_cycle)]
-                c_idx += 1
-
-                official_url = cls.get_official_career_url(comp_clean)
-                li_url = cls.get_official_linkedin_url(comp_clean, candidate_domain or "Engineer")
-                nk_url = cls.get_official_naukri_url(comp_clean, candidate_domain or "Engineer")
-
-                if chan == "LinkedIn":
-                    dest_url = li_url
-                elif chan == "Naukri":
-                    dest_url = nk_url
-                else:
-                    dest_url = official_url
-
-                live_rec = CompanyJob(
-                    job_id=f"OPP-{abs(hash(comp_clean)) % 90000 + 10000}",
-                    company_name=comp_clean,
-                    company_group=grp,
-                    source_channel=chan,
-                    title=f"{candidate_domain or 'Software'} Systems Engineer",
-                    location="Bengaluru / Remote" if chan == "Naukri" else "India / Global Remote",
-                    work_mode="Hybrid" if grp == "MNC" else "Remote",
-                    experience_text="2 - 5 Years",
-                    min_exp=2.0,
-                    max_exp=5.0,
-                    url=dest_url,
-                    skills_required=target_skills,
-                    raw_description=f"Active opportunity for {candidate_domain or 'engineering'} professionals at {comp_clean}. Monitored across official Career Portal, LinkedIn, and Naukri.",
-                    fetched_date=today
-                )
-                session.add(live_rec)
-                new_jobs.append(live_rec)
-                added_count += 1
-
-        if added_count > 0 or len(new_jobs) > len(cached_jobs):
+        if added_count > 0:
             await session.commit()
         return new_jobs
 
@@ -1553,7 +1444,7 @@ class CompanyService:
                         "company_name": c_clean,
                         "location": "Global / India / Remote",
                         "work_mode": "Hybrid / Onsite",
-                        "experience_asked": f"{prof_dict.get('candidate', {}).get('experience_years', 3)}+ Years",
+                        "experience_asked": f"{cand_ctx['matcher'].candidate_exp_years:.1f}+ Years",
                         "min_exp": None,
                         "max_exp": None,
                         "must_have_skills": skills_sample[:4],

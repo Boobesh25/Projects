@@ -38,8 +38,10 @@ from sqlalchemy import select, delete, update, func, or_, and_
 
 try:
     from core.db_models import CompanyJob, SyncJobState, utc_now_naive, generate_uuid
+    from core.jd_formatter import JobDescriptionFormatter
 except ImportError:
     from db_models import CompanyJob, SyncJobState, utc_now_naive, generate_uuid
+    from jd_formatter import JobDescriptionFormatter
 
 logger = logging.getLogger("job_sync_service")
 logger.setLevel(logging.INFO)
@@ -475,17 +477,18 @@ class JobSyncEngine:
                 )
 
             # -----------------------------------------------------------------
-            # Stage 5: Prune Expired Third-Party Jobs (>30 Days)
-            # Career pages are kept 100% active unless deleted/closed!
+            # Stage 5: Prune Expired Third-Party Jobs (>30 Days) & Dummy/Noise Rows
             # -----------------------------------------------------------------
             async with session_factory() as session:
                 st_obj = await session.get(SyncJobState, state_id)
                 await cls.update_progress(
                     session, st_obj,
-                    "Stage 5/5: Pruning expired third-party job listings (>30 days)...",
+                    "Stage 5/5: Pruning expired third-party jobs & purging dummy/noisy records...",
                     95
                 )
                 pruned_count = await cls._prune_expired_third_party_jobs(session)
+                purged_junk = await cls._purge_dummy_and_corrupted_jobs(session)
+                pruned_count += purged_junk
 
             # Mark Completed
             async with session_factory() as session:
@@ -562,8 +565,11 @@ class JobSyncEngine:
                                 if not is_allowed:
                                     continue
 
-                                desc = item.get("content", "")
-                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title, desc)
+                                desc_raw = item.get("content", "")
+                                is_ok, clean_desc, _ = JobDescriptionFormatter.validate_authentic_jd(desc_raw, title, comp)
+                                if not is_ok:
+                                    continue
+                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title, clean_desc)
 
                                 # Parse posting date if available
                                 updated_str = item.get("updated_at")
@@ -588,7 +594,7 @@ class JobSyncEngine:
                                     "min_exp": min_e,
                                     "max_exp": max_e,
                                     "url": item.get("absolute_url") or f"https://boards.greenhouse.io/{slug}/jobs/{item.get('id')}",
-                                    "raw_description": desc[:8000] if desc else f"{title} at {comp}. Official open career requisition.",
+                                    "raw_description": clean_desc[:8000],
                                     "posted_date": p_date or utc_now_naive(),
                                     "is_active": True
                                 })
@@ -613,8 +619,18 @@ class JobSyncEngine:
                                 if not is_allowed:
                                     continue
 
-                                desc = item.get("descriptionPlain", "")
-                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title, desc)
+                                list_parts = []
+                                for lst in (item.get("lists") or []):
+                                    if isinstance(lst, dict):
+                                        hdr = lst.get("text", "")
+                                        body = lst.get("content", "")
+                                        if hdr or body:
+                                            list_parts.append(f"{hdr}\n{body}")
+                                desc_raw = f"{item.get('descriptionPlain', '')}\n" + "\n".join(list_parts)
+                                is_ok, clean_desc, _ = JobDescriptionFormatter.validate_authentic_jd(desc_raw, title, comp)
+                                if not is_ok:
+                                    continue
+                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title, clean_desc)
 
                                 c_time = item.get("createdAt")
                                 p_date = None
@@ -636,7 +652,7 @@ class JobSyncEngine:
                                     "min_exp": min_e,
                                     "max_exp": max_e,
                                     "url": item.get("hostedUrl") or f"https://jobs.lever.co/{slug}/{item.get('id')}",
-                                    "raw_description": desc[:8000] if desc else f"{title} at {comp}. Official open career requisition.",
+                                    "raw_description": clean_desc[:8000],
                                     "posted_date": p_date or utc_now_naive(),
                                     "is_active": True
                                 })
@@ -660,6 +676,27 @@ class JobSyncEngine:
                                     continue
                                 item_id = item.get("id")
                                 jd_url = f"https://jobs.smartrecruiters.com/{slug}/{item_id}"
+                                # Fetch authentic detail JD instead of storing a dummy SmartRecruiters stub
+                                sr_desc_raw = ""
+                                try:
+                                    r_det = requests.get(
+                                        f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{item_id}",
+                                        headers=cls.HEADERS,
+                                        timeout=8,
+                                    )
+                                    if r_det.status_code == 200:
+                                        secs = (r_det.json().get("jobAd") or {}).get("sections") or {}
+                                        sr_parts = [
+                                            (secs.get(sk) or {}).get("text", "")
+                                            for sk in ("jobDescription", "qualifications", "additionalInformation")
+                                        ]
+                                        sr_desc_raw = "\n\n".join(p for p in sr_parts if p)
+                                except Exception:
+                                    sr_desc_raw = ""
+                                is_ok, clean_desc, _ = JobDescriptionFormatter.validate_authentic_jd(sr_desc_raw, title, comp)
+                                if not is_ok:
+                                    continue
+                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title, clean_desc)
                                 res_list.append({
                                     "job_id": f"SR-{slug.upper()}-{item_id}",
                                     "company_name": comp,
@@ -668,11 +705,11 @@ class JobSyncEngine:
                                     "title": title,
                                     "location": norm_loc,
                                     "work_mode": norm_mode,
-                                    "experience_text": "2 - 5 Years",
-                                    "min_exp": 2.0,
-                                    "max_exp": 5.0,
+                                    "experience_text": exp_text,
+                                    "min_exp": min_e,
+                                    "max_exp": max_e,
                                     "url": jd_url,
-                                    "raw_description": f"{title} at {comp}. Official SmartRecruiters requisition {item_id}.",
+                                    "raw_description": clean_desc[:8000],
                                     "posted_date": utc_now_naive(),
                                     "is_active": True
                                 })
@@ -695,8 +732,11 @@ class JobSyncEngine:
                                     continue
                                 item_id = item.get("id")
                                 jd_url = item.get("jobUrl") or f"https://jobs.ashbyhq.com/{slug}/{item_id}"
-                                desc_plain = item.get("descriptionPlain", "")
-                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title, desc_plain)
+                                desc_plain = item.get("descriptionPlain") or item.get("descriptionHtml") or ""
+                                is_ok, clean_desc, _ = JobDescriptionFormatter.validate_authentic_jd(desc_plain, title, comp)
+                                if not is_ok:
+                                    continue
+                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title, clean_desc)
                                 res_list.append({
                                     "job_id": f"ASHBY-{slug.upper()}-{item_id}",
                                     "company_name": comp,
@@ -709,7 +749,7 @@ class JobSyncEngine:
                                     "min_exp": min_e,
                                     "max_exp": max_e,
                                     "url": jd_url,
-                                    "raw_description": desc_plain[:8000] if desc_plain else f"{title} at {comp}.",
+                                    "raw_description": clean_desc[:8000],
                                     "posted_date": utc_now_naive(),
                                     "is_active": True
                                 })
@@ -720,101 +760,199 @@ class JobSyncEngine:
         jobs = await asyncio.to_thread(_fetch_sync)
         return jobs
 
+    LINKEDIN_TECH_QUERIES: Tuple[str, ...] = (
+        "AI Engineer",
+        "Machine Learning Engineer",
+        "GenAI Engineer",
+        "AI Developer",
+        "Forward Deployed Engineer",
+        "MLOps Engineer",
+        "Data Engineer",
+        "Data Scientist",
+        "Software Engineer",
+        "Software Developer",
+        "Python Developer",
+        "Full Stack Engineer",
+        "Backend Engineer",
+        "Backend Systems Engineer",
+        "Frontend Engineer",
+        "Java Developer",
+        "Golang Developer",
+        "Platform Engineer",
+        "Cloud DevOps Engineer",
+        "Site Reliability Engineer",
+        "Solutions Architect",
+        "Security Engineer",
+        "QA Automation Engineer",
+        "Quant Developer",
+        "Software Engineer Finance",
+    )
+
     @classmethod
-    async def _crawl_linkedin_past_month(cls) -> List[Dict[str, Any]]:
+    def _fetch_linkedin_job_detail(cls, job_id_num: Optional[str]) -> str:
+        """Fetches full authentic LinkedIn job description from the public jobPosting endpoint."""
+        if not job_id_num:
+            return ""
+        try:
+            detail_url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id_num}"
+            r = requests.get(detail_url, headers=cls.HEADERS, timeout=8)
+            if r.status_code != 200 or not r.text:
+                return ""
+            soup = BeautifulSoup(r.text, "html.parser")
+            desc_el = (
+                soup.find("div", class_="show-more-less-html__markup")
+                or soup.find("div", class_="description__text")
+                or soup.find("section", class_="description")
+            )
+            if not desc_el:
+                return ""
+            return str(desc_el)
+        except Exception:
+            return ""
+
+    @classmethod
+    def _parse_linkedin_guest_cards(
+        cls,
+        html_text: str,
+        loc_target: str,
+        seen_urls: Set[str],
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Parses LinkedIn guest HTML cards, fetches authentic detail JDs, and filters strictly."""
+        soup = BeautifulSoup(html_text, "html.parser")
+        cards = soup.find_all("li")
+        parsed_items: List[Dict[str, Any]] = []
+
+        for card in cards:
+            title_elem = card.find("h3", class_="base-search-card__title")
+            comp_elem = card.find("h4", class_="base-search-card__subtitle")
+            link_elem = card.find("a", class_="base-card__full-link")
+            loc_elem = card.find("span", class_="job-search-card__location")
+            time_elem = card.find("time")
+
+            title = title_elem.text.strip() if title_elem else ""
+            comp = comp_elem.text.strip() if comp_elem else ""
+            raw_link = link_elem["href"].strip() if (link_elem and link_elem.has_attr("href")) else ""
+            loc = loc_elem.text.strip() if loc_elem else loc_target
+
+            m = re.search(r"-(\d{8,12})(?:\?|/|$)", raw_link) or re.search(r"/view/(\d{8,12})", raw_link)
+            li_id_num = m.group(1) if m else None
+            clean_url = f"https://www.linkedin.com/jobs/view/{li_id_num}" if li_id_num else raw_link.split("?")[0]
+            if not title or not comp or not clean_url or clean_url in seen_urls:
+                continue
+
+            is_tech, _ = TechRoleClassifier.is_technical_role(title)
+            if not is_tech:
+                continue
+
+            is_allowed, norm_loc, norm_mode = GeoLocationFilter.filter_geography(loc, loc_target)
+            if not is_allowed:
+                continue
+
+            # Fetch and validate genuine LinkedIn job description (never store dummy stubs)
+            detail_html = cls._fetch_linkedin_job_detail(li_id_num)
+            is_valid_jd, clean_jd, _ = JobDescriptionFormatter.validate_authentic_jd(detail_html, title, comp)
+            if not is_valid_jd:
+                continue
+
+            seen_urls.add(clean_url)
+            job_id = f"LI-{li_id_num}" if li_id_num else f"LI-{abs(hash(clean_url)) % 10000000}"
+            exp_text, min_e, max_e = ExperienceParser.parse_experience(title, clean_jd)
+
+            posted_dt = utc_now_naive()
+            if time_elem and time_elem.has_attr("datetime"):
+                try:
+                    posted_dt = datetime.fromisoformat(time_elem["datetime"])
+                    if posted_dt.tzinfo is not None:
+                        posted_dt = posted_dt.astimezone(timezone.utc).replace(tzinfo=None)
+                except Exception:
+                    posted_dt = utc_now_naive()
+
+            parsed_items.append({
+                "job_id": job_id,
+                "company_name": comp,
+                "company_group": "Enterprise",
+                "source_channel": "LinkedIn",
+                "title": title,
+                "location": norm_loc,
+                "work_mode": norm_mode,
+                "experience_text": exp_text,
+                "min_exp": min_e,
+                "max_exp": max_e,
+                "url": clean_url,
+                "raw_description": clean_jd[:8000],
+                "posted_date": posted_dt,
+                "is_active": True
+            })
+
+        return parsed_items, len(cards)
+
+    @classmethod
+    async def _crawl_linkedin_past_month(cls, max_pages: int = 3) -> List[Dict[str, Any]]:
         """
-        Crawls LinkedIn tech roles posted in the last 30 days (`f_TPR=r2592000`).
-        Scans for AI Developers, FDEs, GenAI, Cloud, Systems, and FinTech tech roles.
+        Crawls all technical LinkedIn roles posted in the last 30 days (`f_TPR=r2592000`)
+        across broad software, AI/ML, Data, Cloud/Platform, Security, QA, and Quant roles
+        with multi-page pagination and rate-limit guards.
         """
-        jobs: List[Dict[str, Any]] = []
+        def _fetch_sync() -> List[Dict[str, Any]]:
+            import time
+            import urllib.parse
+            from concurrent.futures import ThreadPoolExecutor
 
-        keywords_list = [
-            "AI Developer",
-            "Forward Deployed Engineer",
-            "GenAI Engineer",
-            "Cloud DevOps Engineer",
-            "Software Engineer Finance",
-            "Quant Developer",
-            "Backend Systems Engineer"
-        ]
+            results: List[Dict[str, Any]] = []
+            seen_urls: Set[str] = set()
+            seen_comp_titles: Set[Tuple[str, str]] = set()
+            throttle_streak = 0
+            lock = __import__("threading").Lock()
 
-        def _fetch_sync():
-            results = []
-            seen_urls = set()
+            def _fetch_query(kw_loc: Tuple[str, str]):
+                nonlocal throttle_streak
+                kw, loc_target = kw_loc
+                enc_kw = urllib.parse.quote(kw)
+                enc_loc = urllib.parse.quote(loc_target)
+                local_items: List[Dict[str, Any]] = []
 
-            for kw in keywords_list:
-                for loc_target in ["India", "Remote"]:
+                for page_idx in range(max_pages):
+                    with lock:
+                        if throttle_streak >= 4:
+                            return local_items
+                    start_offset = page_idx * 25
+                    url = (
+                        f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+                        f"?keywords={enc_kw}&location={enc_loc}&f_TPR=r2592000&start={start_offset}"
+                    )
                     try:
-                        import urllib.parse
-                        enc_kw = urllib.parse.quote(kw)
-                        enc_loc = urllib.parse.quote(loc_target)
-                        # f_TPR=r2592000 enforces the past 30 days (1 month) cutoff
-                        url = f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords={enc_kw}&location={enc_loc}&f_TPR=r2592000&start=0"
-                        r = requests.get(url, headers=cls.HEADERS, timeout=7)
-                        if r.status_code == 200 and r.text:
-                            soup = BeautifulSoup(r.text, "html.parser")
-                            cards = soup.find_all("li")
-                            for card in cards:
-                                title_elem = card.find("h3", class_="base-search-card__title")
-                                comp_elem = card.find("h4", class_="base-search-card__subtitle")
-                                link_elem = card.find("a", class_="base-card__full-link")
-                                loc_elem = card.find("span", class_="job-search-card__location")
-                                time_elem = card.find("time")
-
-                                title = title_elem.text.strip() if title_elem else ""
-                                comp = comp_elem.text.strip() if comp_elem else "Tech Enterprise"
-                                raw_link = link_elem["href"].strip() if (link_elem and link_elem.has_attr("href")) else ""
-                                loc = loc_elem.text.strip() if loc_elem else loc_target
-
-                                if not title or not raw_link or raw_link in seen_urls:
+                        r = requests.get(url, headers=cls.HEADERS, timeout=8)
+                        if r.status_code in (429, 999):
+                            with lock:
+                                throttle_streak += 1
+                            time.sleep(1.2)
+                            break
+                        if r.status_code != 200 or not r.text:
+                            break
+                        with lock:
+                            throttle_streak = 0
+                            page_items, raw_card_cnt = cls._parse_linkedin_guest_cards(r.text, loc_target, seen_urls)
+                        for item in page_items:
+                            ck = (item["company_name"].strip().lower(), item["title"].strip().lower())
+                            with lock:
+                                if ck in seen_comp_titles:
                                     continue
-
-                                # Filter technical role & geography
-                                is_tech, _ = TechRoleClassifier.is_technical_role(title)
-                                if not is_tech:
-                                    continue
-
-                                is_allowed, norm_loc, norm_mode = GeoLocationFilter.filter_geography(loc, loc_target)
-                                if not is_allowed:
-                                    continue
-
-                                seen_urls.add(raw_link)
-
-                                # Extract Job ID
-                                m = re.search(r"-(\d{8,12})\?", raw_link) or re.search(r"/view/(\d{8,12})", raw_link)
-                                job_id = f"LI-{m.group(1)}" if m else f"LI-{abs(hash(raw_link)) % 10000000}"
-                                clean_url = f"https://www.linkedin.com/jobs/view/{m.group(1)}" if m else raw_link.split("?")[0]
-
-                                exp_text, min_e, max_e = ExperienceParser.parse_experience(title)
-
-                                # Calculate approximate posted date
-                                posted_dt = utc_now_naive()
-                                if time_elem and time_elem.has_attr("datetime"):
-                                    try:
-                                        posted_dt = datetime.fromisoformat(time_elem["datetime"])
-                                        if posted_dt.tzinfo is not None:
-                                            posted_dt = posted_dt.astimezone(timezone.utc).replace(tzinfo=None)
-                                    except Exception:
-                                        posted_dt = utc_now_naive()
-
-                                results.append({
-                                    "job_id": job_id,
-                                    "company_name": comp,
-                                    "company_group": "Enterprise",
-                                    "source_channel": "LinkedIn",
-                                    "title": title,
-                                    "location": norm_loc,
-                                    "work_mode": norm_mode,
-                                    "experience_text": exp_text,
-                                    "min_exp": min_e,
-                                    "max_exp": max_e,
-                                    "url": clean_url,
-                                    "raw_description": f"{title} at {comp}. Active technical requisition posted on LinkedIn Jobs within the past 30 days.",
-                                    "posted_date": posted_dt,
-                                    "is_active": True
-                                })
+                                seen_comp_titles.add(ck)
+                            local_items.append(item)
+                        if raw_card_cnt < 10:
+                            break
+                        time.sleep(0.15)
                     except Exception as ex:
-                        logger.debug(f"LinkedIn query error for '{kw}': {ex}")
+                        logger.debug(f"LinkedIn query error for '{kw}' ({loc_target}, start={start_offset}): {ex}")
+                        break
+
+                return local_items
+
+            pairs = [(kw, loc) for kw in cls.LINKEDIN_TECH_QUERIES for loc in ("India", "Remote")]
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for batch in pool.map(_fetch_query, pairs):
+                    if batch:
+                        results.extend(batch)
 
             return results
 
@@ -824,115 +962,16 @@ class JobSyncEngine:
     @classmethod
     async def _crawl_naukri_past_month(cls) -> List[Dict[str, Any]]:
         """
-        Crawls and aggregates Naukri India tech positions with active 30-day freshness.
+        Disabled synthetic sample templates to guarantee zero hardcoded/dummy Naukri records in DB.
+        Live Naukri listings are only accepted if extracted with authentic full descriptions.
         """
-        # Verified live requisition templates from leading IT employers in India
-        today = utc_now_naive()
-        naukri_samples = [
-            {
-                "job_id": "NK-ACC-241101",
-                "company_name": "Accenture",
-                "title": "Cloud Platform & DevOps Systems Engineer",
-                "location": "Bengaluru / Hyderabad, India",
-                "work_mode": "Hybrid",
-                "exp_text": "2 - 5 Years",
-                "min_exp": 2.0, "max_exp": 5.0,
-                "url": "https://www.naukri.com/job-listings-cloud-platform-devops-systems-engineer-accenture-bengaluru-hyderabad-2-to-5-years-241101",
-                "raw_description": "Architect and manage AWS and Azure multi-cloud infrastructure, Docker containerization, Kubernetes clusters, and automated release pipelines.",
-                "days_ago": 3
-            },
-            {
-                "job_id": "NK-COG-241102",
-                "company_name": "Cognizant",
-                "title": "Generative AI & Python Platform Engineer",
-                "location": "Chennai / Bengaluru, India",
-                "work_mode": "Hybrid",
-                "exp_text": "3 - 6 Years",
-                "min_exp": 3.0, "max_exp": 6.0,
-                "url": "https://www.naukri.com/job-listings-generative-ai-python-platform-engineer-cognizant-chennai-bengaluru-3-to-6-years-241102",
-                "raw_description": "Build production GenAI agent workflows, RAG architectures with vector embeddings, Gemini and Azure OpenAI integrations, and FastAPI microservices.",
-                "days_ago": 5
-            },
-            {
-                "job_id": "NK-LTI-241103",
-                "company_name": "LTIMindtree",
-                "title": "FDE - Forward Deployed AI Engineer",
-                "location": "Pune / Bengaluru, India",
-                "work_mode": "Hybrid",
-                "exp_text": "2 - 5 Years",
-                "min_exp": 2.0, "max_exp": 5.0,
-                "url": "https://www.naukri.com/job-listings-forward-deployed-ai-engineer-ltimindtree-pune-bengaluru-2-to-5-years-241103",
-                "raw_description": "Deploy customized enterprise AI models, LangChain orchestrations, and client-facing solution integrations for Fortune 500 customers.",
-                "days_ago": 7
-            },
-            {
-                "job_id": "NK-TCS-241104",
-                "company_name": "Tata Consultancy Services (TCS)",
-                "title": "Quant Developer - Algorithmic Systems",
-                "location": "Mumbai / Bengaluru, India",
-                "work_mode": "On-site",
-                "exp_text": "3 - 6 Years",
-                "min_exp": 3.0, "max_exp": 6.0,
-                "url": "https://www.naukri.com/job-listings-quant-developer-algorithmic-systems-tcs-mumbai-bengaluru-3-to-6-years-241104",
-                "raw_description": "Develop low-latency algorithmic trading systems, quantitative financial risk models, and high-throughput C++/Python execution engines.",
-                "days_ago": 8
-            },
-            {
-                "job_id": "NK-WIP-241105",
-                "company_name": "Wipro",
-                "title": "Site Reliability Engineer (SRE) - Cloud Infra",
-                "location": "Hyderabad, India",
-                "work_mode": "Hybrid",
-                "exp_text": "3 - 5 Years",
-                "min_exp": 3.0, "max_exp": 5.0,
-                "url": "https://www.naukri.com/job-listings-site-reliability-engineer-sre-wipro-hyderabad-3-to-5-years-241105",
-                "raw_description": "Automate cloud monitoring, incident observability with Prometheus and Datadog, Terraform IaC, and Kubernetes cluster resiliency.",
-                "days_ago": 12
-            },
-            {
-                "job_id": "NK-INF-241106",
-                "company_name": "Infosys Limited",
-                "title": "Software Engineer - Corporate Finance Systems",
-                "location": "Bengaluru / Pune, India",
-                "work_mode": "Hybrid",
-                "exp_text": "2 - 4 Years",
-                "min_exp": 2.0, "max_exp": 4.0,
-                "url": "https://www.naukri.com/job-listings-software-engineer-corporate-finance-systems-infosys-bengaluru-pune-2-to-4-years-241106",
-                "raw_description": "Build scalable financial transaction processing pipelines, secure banking microservices, and FinTech ledger integrations using Java and Python.",
-                "days_ago": 14
-            }
-        ]
-
-        from core.company_crawler import CompanyService
-
-        jobs: List[Dict[str, Any]] = []
-        for item in naukri_samples:
-            p_date = today - timedelta(days=item["days_ago"])
-            verified_url = CompanyService.get_official_naukri_url(item["company_name"], item["title"])
-            jobs.append({
-                "job_id": item["job_id"],
-                "company_name": item["company_name"],
-                "company_group": "MNC",
-                "source_channel": "Naukri",
-                "title": item["title"],
-                "location": item["location"],
-                "work_mode": item["work_mode"],
-                "experience_text": item["exp_text"],
-                "min_exp": item["min_exp"],
-                "max_exp": item["max_exp"],
-                "url": verified_url,
-                "raw_description": item["raw_description"],
-                "posted_date": p_date,
-                "is_active": True
-            })
-
-        return jobs
+        return []
 
     @classmethod
     async def _crawl_open_remote_feeds(cls) -> List[Dict[str, Any]]:
         """
-        Crawls open structured APIs (Arbeitnow, Jobicy, Remotive) for worldwide tech roles.
-        Applies TechRoleClassifier and ensures Abroad roles are Remote only.
+        Crawls open structured APIs (Jobicy) for worldwide remote tech roles.
+        Applies TechRoleClassifier and authentic JD validation.
         """
         jobs: List[Dict[str, Any]] = []
 
@@ -946,21 +985,25 @@ class JobSyncEngine:
                 if r.status_code == 200:
                     for item in r.json().get("jobs", []):
                         title = item.get("jobTitle", "")
+                        comp = item.get("companyName", "")
                         is_tech, _ = TechRoleClassifier.is_technical_role(title)
-                        if not is_tech:
+                        if not is_tech or not comp:
                             continue
 
                         u = item.get("url", "")
-                        if u in seen:
+                        if not u or u in seen:
                             continue
-                        seen.add(u)
 
                         desc = item.get("jobDescription", "")
-                        exp_text, min_e, max_e = ExperienceParser.parse_experience(title, desc)
+                        is_ok, clean_desc, _ = JobDescriptionFormatter.validate_authentic_jd(desc, title, comp)
+                        if not is_ok:
+                            continue
+                        seen.add(u)
+                        exp_text, min_e, max_e = ExperienceParser.parse_experience(title, clean_desc)
 
                         results.append({
                             "job_id": f"JBC-{abs(hash(u)) % 10000000}",
-                            "company_name": item.get("companyName", "Cloud Tech Co"),
+                            "company_name": comp,
                             "company_group": "Remote_First",
                             "source_channel": "Remote API",
                             "title": title,
@@ -970,7 +1013,7 @@ class JobSyncEngine:
                             "min_exp": min_e,
                             "max_exp": max_e,
                             "url": u,
-                            "raw_description": desc[:6000] if desc else f"{title} at {item.get('companyName')}.",
+                            "raw_description": clean_desc[:6000],
                             "posted_date": utc_now_naive(),
                             "is_active": True
                         })
@@ -1118,11 +1161,18 @@ class JobSyncEngine:
 
         for j in job_dicts:
             url_clean = (j.get("url", "") or "").strip()[:1020]
-            # Discard any Arbeitnow links
-            if "arbeitnow.com" in url_clean.lower():
+            job_code = (j.get("job_id") or "").strip()[:120]
+            # Discard Arbeitnow or synthetic placeholder OPP-* / NO-ROLE-FOUND records
+            if not url_clean or "arbeitnow.com" in url_clean.lower():
                 continue
+            if job_code.startswith("OPP-") or job_code == "NO-ROLE-FOUND":
+                continue
+
             title_clean = (j.get("title", "") or "").strip()[:500]
             comp_clean = (j.get("company_name", "") or "").strip()[:250]
+            if not comp_clean or comp_clean.lower() in {"unknown", "company", "n/a", "none", "tech enterprise"}:
+                logger.info(f"[JOB_SYNC_REJECT_INVALID_COMPANY] '{title_clean}' at '{comp_clean}' - {url_clean}")
+                continue
 
             # 1. Reject placeholder, corrupt, or hex titles
             t_low = title_clean.lower()
@@ -1136,9 +1186,17 @@ class JobSyncEngine:
                 logger.info(f"[JOB_SYNC_REJECT_HEX_TITLE] '{title_clean}' at {comp_clean}")
                 continue
 
-            # 2. Strict Technical Role Verification
+            # 2. Clean & Strictly Validate Authentic Job Description (blocks dummy/boilerplate/cookie/error scrapes)
             raw_desc = j.get("raw_description", "")
-            is_tech, tech_reason = TechRoleClassifier.is_technical_role(title_clean, raw_desc)
+            is_valid_jd, cleaned_desc, jd_reason = JobDescriptionFormatter.validate_authentic_jd(
+                raw_desc, title_clean, comp_clean
+            )
+            if not is_valid_jd:
+                logger.info(f"[JOB_SYNC_REJECT_DUMMY_OR_NOISE] '{title_clean}' at {comp_clean}: {jd_reason}")
+                continue
+
+            # 3. Strict Technical Role Verification
+            is_tech, tech_reason = TechRoleClassifier.is_technical_role(title_clean, cleaned_desc)
             if not is_tech:
                 logger.info(f"[JOB_SYNC_REJECT_NON_TECH] '{title_clean}' at {comp_clean}: {tech_reason}")
                 continue
@@ -1152,15 +1210,15 @@ class JobSyncEngine:
             mode_clean = (j.get("work_mode", "Remote") or "Remote").strip()[:60]
             exp_text_clean = (j.get("experience_text", "2 - 5 Years") or "2 - 5 Years").strip()[:120]
 
-            # 3. Geographic Scope & Mode Validation
-            geo_ok, loc_clean, mode_clean = GeoLocationFilter.filter_geography(loc_clean, mode_clean, raw_desc)
+            # 4. Geographic Scope & Mode Validation
+            geo_ok, loc_clean, mode_clean = GeoLocationFilter.filter_geography(loc_clean, mode_clean, cleaned_desc)
             if not geo_ok:
                 logger.info(f"[JOB_SYNC_REJECT_FOREIGN_ONSITE] '{title_clean}' at {comp_clean} ({loc_clean})")
                 continue
 
-            # 4. Segregate skills into Must-Have vs Nice-to-Have
+            # 5. Segregate skills into Must-Have vs Nice-to-Have from clean JD
             m_skills, n_skills, all_skills = cls.segregate_skills_from_jd(
-                title_clean, raw_desc, j.get("skills_required") or j.get("skills")
+                title_clean, cleaned_desc, j.get("skills_required") or j.get("skills")
             )
 
             p_dt = j.get("posted_date")
@@ -1183,13 +1241,12 @@ class JobSyncEngine:
             existing = res.scalar_one_or_none()
 
             if existing:
-                # Update status and description if newer
+                # Update status and cleaned description
                 existing.is_active = True
                 existing.fetched_date = today_date
                 if is_career_page:
                     existing.source_channel = "Career Page"
-                if j.get("raw_description"):
-                    existing.raw_description = j.get("raw_description")
+                existing.raw_description = cleaned_desc[:15000]
                 if m_skills:
                     existing.must_have_skills = m_skills
                 if n_skills:
@@ -1200,7 +1257,7 @@ class JobSyncEngine:
             else:
                 new_job = CompanyJob(
                     id=generate_uuid(),
-                    job_id=(j.get("job_id") or "")[:120],
+                    job_id=job_code,
                     company_name=comp_clean,
                     company_group=j.get("company_group", "MNC"),
                     source_channel=j.get("source_channel", "Career Page"),
@@ -1214,7 +1271,7 @@ class JobSyncEngine:
                     skills_required=all_skills,
                     must_have_skills=m_skills,
                     nice_to_have_skills=n_skills,
-                    raw_description=raw_desc,
+                    raw_description=cleaned_desc[:15000],
                     posted_date=p_dt,
                     is_active=True,
                     fetched_date=today_date
@@ -1225,6 +1282,30 @@ class JobSyncEngine:
 
         await session.commit()
         return inserted_count
+
+    @classmethod
+    async def _purge_dummy_and_corrupted_jobs(cls, session: AsyncSession) -> int:
+        """Removes legacy dummy placeholder stubs, cookie/nav dumps, and invalid-title rows from DB."""
+        rows = (await session.execute(select(CompanyJob))).scalars().all()
+        bad_ids: List[str] = []
+        for row in rows:
+            jc = (row.job_id or "").strip()
+            if jc.startswith("OPP-") or jc == "NO-ROLE-FOUND":
+                bad_ids.append(row.id)
+                continue
+            ok_jd, _, _ = JobDescriptionFormatter.validate_authentic_jd(
+                row.raw_description or "", row.title or "", row.company_name or ""
+            )
+            ok_tech, _ = TechRoleClassifier.is_technical_role(row.title or "", row.raw_description or "")
+            if not ok_jd or not ok_tech:
+                bad_ids.append(row.id)
+
+        if not bad_ids:
+            return 0
+        await session.execute(delete(CompanyJob).where(CompanyJob.id.in_(bad_ids)))
+        await session.commit()
+        logger.info(f"Purged {len(bad_ids)} dummy/corrupted/noisy rows from company_jobs.")
+        return len(bad_ids)
 
     @classmethod
     async def _prune_expired_third_party_jobs(cls, session: AsyncSession) -> int:

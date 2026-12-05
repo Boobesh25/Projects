@@ -533,9 +533,11 @@ async def get_my_profile(
     user = await session.scalar(select(User).where(User.id == user_id))
     computed_exp = profile.experience_years
     try:
+        import yaml
         from core.profile_optimizer import get_candidate_base_markdown
         base_md = get_candidate_base_markdown(user.email if user else "", profile.profile_yaml)
-        exp_calc = DocumentProfileAnalyzer.compute_work_experience_years(base_md)
+        prof_dict = yaml.safe_load(profile.profile_yaml) or {}
+        exp_calc = DocumentProfileAnalyzer.resolve_authentic_experience_years(base_md, prof_dict)
         if exp_calc is not None:
             computed_exp = exp_calc
     except Exception:
@@ -670,12 +672,16 @@ def _eval_cache_path(user_id: str) -> str:
     return os.path.join(cache_dir, f"{safe_uid}_{db_tag}.json")
 
 
+EVAL_CACHE_SCHEMA_VERSION = "v2_work_exp"
+
+
 def _save_user_eval_cache(user_id: str, analysis_dict: Dict[str, Any], active_db_count: Optional[int] = None):
     import json
     now_dt = utc_now_naive()
     all_res = analysis_dict.get("all_results") or []
     eval_db_ids = [str(it["db_job_id"]) for it in all_res if it.get("db_job_id")]
     payload = {
+        "cache_version": EVAL_CACHE_SCHEMA_VERSION,
         "evaluated_at": now_dt.isoformat(),
         "evaluated_date": now_dt.date().isoformat(),
         "evaluated_db_job_ids": eval_db_ids,
@@ -697,7 +703,7 @@ def _load_user_eval_cache(user_id: str) -> Optional[Dict[str, Any]]:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict) and data.get("results"):
+        if isinstance(data, dict) and data.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and data.get("results"):
             return data
     except Exception:
         pass

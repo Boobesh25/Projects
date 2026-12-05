@@ -537,6 +537,48 @@ def test_score_guard_already_present_and_chat_prompts(monkeypatch):
     assert GeneralAgent.classify_task("Resolved Redis lock contention under peak load reducing p99 latency 42%", follow_hist) == "DOCUMENT_EDITOR"
 
 
+def test_resolve_authentic_experience_ignores_legacy_7yr_and_supports_till_date():
+    from core.cv_analyzer import DocumentProfileAnalyzer
+
+    # 1. Till Date / MM/YYYY work dates + BSc without dots + Academic Credentials section
+    doc = """# Candidate
+## Work Experience
+Software Engineer - Corent
+01/2023 - Till Date
+- Built Python FastAPI services.
+
+## Academic Credentials
+BSc Computer Science (2019 - 2022)
+"""
+    calc = DocumentProfileAnalyzer.compute_work_experience_years(doc)
+    assert calc is not None and 3.5 <= calc <= 4.5
+
+    # 2. Legacy stale YAML (experience_years: 7.0 + synthetic fallback 2019 - Present)
+    stale_yaml = """
+candidate:
+  name: Candidate
+  professional_title: Software Engineer
+  experience_years: 7.0
+summaries:
+  primary: AI Engineer with 3+ years of production experience building FastAPI and GenAI systems.
+experience:
+  - company: Technical Experience
+    role: Software Engineer
+    period:
+      display: 2019 - Present
+    bullets:
+      - Built production FastAPI microservices.
+education:
+  - degree: BSc Computer Science
+    institution: Mar Gregorios College
+    year: 2019 - 2022
+"""
+    ctx = ProATSAuditEngine.prepare_candidate_context("# Candidate\n## Work Experience\n- Built APIs.", stale_yaml)
+    assert ctx["matcher"].candidate_exp_years <= 4.0
+    assert ctx["matcher"].candidate_exp_years != 7.0
+
+
+
 
 
 

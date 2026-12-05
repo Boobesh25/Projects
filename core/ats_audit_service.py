@@ -425,7 +425,7 @@ class ProATSAuditEngine:
                 user_name="Candidate"
             )
         matcher = JobMatcher(prof_dict)
-        computed_exp = DocumentProfileAnalyzer.compute_work_experience_years(clean_doc)
+        computed_exp = DocumentProfileAnalyzer.resolve_authentic_experience_years(clean_doc, prof_dict)
         if computed_exp is not None:
             matcher.candidate_exp_years = computed_exp
         base_skill_set: Set[str] = set(s.lower() for s in (cand_skills or []) + list(matcher.verified_skills or []))
@@ -472,7 +472,7 @@ class ProATSAuditEngine:
                     user_name="Candidate"
                 )
             matcher = JobMatcher(prof_dict)
-            computed_exp = DocumentProfileAnalyzer.compute_work_experience_years(clean_doc)
+            computed_exp = DocumentProfileAnalyzer.resolve_authentic_experience_years(clean_doc, prof_dict)
             if computed_exp is not None:
                 matcher.candidate_exp_years = computed_exp
             cand_skill_set = set(s.lower() for s in (cand_skills or []) + list(matcher.verified_skills or []))

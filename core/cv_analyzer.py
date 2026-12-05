@@ -89,6 +89,11 @@ class DocumentProfileAnalyzer:
                     # Enrich any missing sections using deterministic extractor
                     det_dict = cls._deterministic_parse(raw_text, default_name=user_name)
                     cls._merge_fallback_sections(llm_dict, det_dict)
+                    auth_exp = cls.resolve_authentic_experience_years(raw_text, llm_dict)
+                    if auth_exp is not None:
+                        llm_dict.setdefault("candidate", {})["experience_years"] = auth_exp
+                    elif not llm_dict.get("candidate", {}).get("experience_years"):
+                        llm_dict.setdefault("candidate", {})["experience_years"] = det_dict.get("candidate", {}).get("experience_years", 3.0)
                     yaml_str = yaml.dump(llm_dict, sort_keys=False, allow_unicode=True)
                     skills = cls._collect_skills_from_dict(llm_dict)
                     return yaml_str, skills, llm_dict
@@ -120,9 +125,9 @@ class DocumentProfileAnalyzer:
             ("skills", re.compile(r"^(?:technical\s+skills|core\s+competencies|key\s+skills|technical\s+proficiencies|technical\s+expertise|skills\s*(?:&|and)\s*abilities|skills|technologies|tools\s*(?:&|and)\s*technologies)\b", re.IGNORECASE)),
             ("experience", re.compile(r"^(?:professional\s+experience|work\s+experience|employment\s+history|relevant\s+experience|experience|career\s+history|work\s+history)\b", re.IGNORECASE)),
             ("projects", re.compile(r"^(?:personal\s+projects|technical\s+projects|key\s+projects|flagship\s+projects|academic\s+projects|projects|poc\s*(?:&|and)\s*projects)\b", re.IGNORECASE)),
-            ("education", re.compile(r"^(?:education\s*(?:&|and)\s*credentials|academic\s+background|educational\s+qualifications|academics|education)\b", re.IGNORECASE)),
+            ("education", re.compile(r"^(?:education\s*(?:&|and)\s*credentials|academic\s+background|academic\s+credentials|academic\s+qualifications|educational\s+qualifications|qualifications|scholastic|academics|education)\b", re.IGNORECASE)),
             ("certifications", re.compile(r"^(?:certifications\s*(?:&|and)\s*licenses|licenses\s*(?:&|and)\s*certifications|certifications|credentials|certificates)\b", re.IGNORECASE)),
-            ("awards", re.compile(r"^(?:honors\s*(?:&|and)\s*awards|awards\s*(?:&|and)\s*achievements|awards|achievements)\b", re.IGNORECASE)),
+            ("awards", re.compile(r"^(?:honors\s*(?:&|and)\s*awards|awards\s*(?:&|and)\s*achievements|awards|achievements|personal\s+details|personal\s+profile|declaration|hobbies)\b", re.IGNORECASE)),
         ]
 
         lines = text.split("\n")
@@ -150,21 +155,31 @@ class DocumentProfileAnalyzer:
         return {k: "\n".join(v).strip() for k, v in sections.items()}
 
     @classmethod
-    def compute_work_experience_years(cls, doc_or_exp_text: str) -> Optional[float]:
+    def compute_work_experience_years(
+        cls,
+        doc_or_exp_text: str,
+        exclude_year_pairs: Optional[List[Tuple[int, int]]] = None,
+    ) -> Optional[float]:
         """
         Calculates authentic total work experience years strictly from Work Experience sections,
-        excluding Education dates (e.g. B.Sc / M.Sc / B.Tech) so college graduation years never inflate tenure.
+        excluding Education dates (e.g. B.Sc / M.Sc / B.Tech / HSC) so college graduation years never inflate tenure.
         """
         if not (doc_or_exp_text or "").strip():
             return None
 
+        edu_noise = re.compile(
+            r"\b(?:b\.?sc|m\.?sc|b\.?tech|m\.?tech|b\.?c\.?a|m\.?c\.?a|b\.?com|m\.?com|b\.?b\.?a|m\.?b\.?a|b\.?e\b|m\.?e\b|ph\.?d|"
+            r"bachelor|master|university|college|correspondance|correspondence|cgpa|gpa|school|diploma|polytechnic|"
+            r"higher\s*secondary|senior\s*secondary|secondary|hsc|ssc|sslc|10th|12th|graduation|graduated|institute|academy|gregorios)\b",
+            re.I,
+        )
+
         sections = cls._split_into_sections(doc_or_exp_text)
         target_text = sections.get("experience", "").strip()
         if not target_text:
-            # If caller passed an experience-only block already, use non-education lines
             target_text = "\n".join(
                 ln for ln in doc_or_exp_text.splitlines()
-                if not re.search(r"\b(?:b\.sc|m\.sc|b\.tech|m\.tech|b\.e\b|bachelor|master|university|college|correspondance|cgpa|gpa|diploma|high\s*school)\b", ln, re.I)
+                if not edu_noise.search(ln)
             )
 
         month_map = {
@@ -174,14 +189,20 @@ class DocumentProfileAnalyzer:
             "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12
         }
         month_re = r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)\.?"
+        pres_re = r"(present|current|now|till\s*date|till\s*now|to\s*date|ongoing|continuing)"
         range_re = re.compile(
-            rf"(?:({month_re})\s+)?(20\d\d|199\d)\s*[-–—to]+\s*(?:(present|current|now)|(?:({month_re})\s+)?(20\d\d))",
-            re.IGNORECASE
+            rf"(?:({month_re})\s*['’]?\s*)?(20\d\d|199\d)\s*(?:-|–|—|\bto\b)\s*(?:{pres_re}|(?:({month_re})\s*['’]?\s*)?(20\d\d))",
+            re.IGNORECASE,
         )
+        num_range_re = re.compile(
+            rf"\b(0?[1-9]|1[0-2])[/\-](20\d\d)\s*(?:-|–|—|\bto\b)\s*(?:{pres_re}|(0?[1-9]|1[0-2])[/\-](20\d\d))\b",
+            re.IGNORECASE,
+        )
+        since_re = re.compile(rf"\bsince\s+(?:({month_re})\s+)?(20\d\d)\b", re.IGNORECASE)
 
         now = datetime.now()
         now_ym = now.year * 12 + now.month
-        edu_noise = re.compile(r"\b(?:b\.sc|m\.sc|b\.tech|m\.tech|b\.e\b|bachelor|master|university|college|correspondance|cgpa|gpa|school|diploma)\b", re.I)
+        excl_pairs = set(exclude_year_pairs or [])
 
         intervals: List[Tuple[int, int]] = []
         lines = target_text.splitlines()
@@ -189,19 +210,49 @@ class DocumentProfileAnalyzer:
             ctx = ln + (" " + lines[idx - 1] if idx > 0 else "")
             if edu_noise.search(ctx):
                 continue
+            matched_num = False
+            for nm in num_range_re.finditer(ln):
+                matched_num = True
+                s_mon = int(nm.group(1))
+                s_yr = int(nm.group(2))
+                pres = nm.group(3)
+                e_yr = now.year if pres else int(nm.group(5))
+                if (s_yr, e_yr) in excl_pairs:
+                    continue
+                start_ym = s_yr * 12 + s_mon
+                end_ym = now_ym if pres else min(now_ym, e_yr * 12 + int(nm.group(4)))
+                if start_ym <= end_ym <= now_ym + 12:
+                    intervals.append((start_ym, end_ym))
+            if matched_num:
+                continue
+
+            found_range = False
             for m in range_re.finditer(ln):
+                found_range = True
                 s_mon_s, s_yr_s, pres, e_mon_s, e_yr_s = m.groups()
                 s_yr = int(s_yr_s)
+                e_yr = now.year if pres else int(e_yr_s)
+                if (s_yr, e_yr) in excl_pairs:
+                    continue
                 s_mon = month_map.get((s_mon_s or "").rstrip(".").lower(), 1)
                 start_ym = s_yr * 12 + s_mon
                 if pres:
                     end_ym = now_ym
                 else:
-                    e_yr = int(e_yr_s)
                     e_mon = month_map.get((e_mon_s or "").rstrip(".").lower(), 12)
                     end_ym = min(now_ym, e_yr * 12 + e_mon)
                 if start_ym <= end_ym <= now_ym + 12:
                     intervals.append((start_ym, end_ym))
+
+            if not found_range:
+                sm = since_re.search(ln)
+                if sm:
+                    s_mon_s, s_yr_s = sm.groups()
+                    s_yr = int(s_yr_s)
+                    s_mon = month_map.get((s_mon_s or "").rstrip(".").lower(), 1)
+                    start_ym = s_yr * 12 + s_mon
+                    if start_ym <= now_ym:
+                        intervals.append((start_ym, now_ym))
 
         if not intervals:
             return None
@@ -218,6 +269,75 @@ class DocumentProfileAnalyzer:
 
         total_months = sum((e - s + 1) for s, e in merged)
         return max(0.5, round(total_months / 12.0, 1))
+
+    @classmethod
+    def resolve_authentic_experience_years(
+        cls,
+        doc_text: str,
+        prof_dict: Optional[Dict[str, Any]] = None,
+    ) -> Optional[float]:
+        """
+        Resolves genuine work experience years using document Work Experience dates first,
+        filtering out any education date intervals or legacy synthetic fallbacks stored in YAML,
+        then falling back to explicit Summary tenure statements (e.g. '3+ years') before stale metadata.
+        """
+        pd = prof_dict or {}
+        edu_pairs: List[Tuple[int, int]] = []
+        earliest_edu_start: Optional[int] = None
+        for ed in (pd.get("education") or []):
+            if not isinstance(ed, dict):
+                continue
+            yr_blob = f"{ed.get('period', '')} {ed.get('year', '')} {ed.get('degree', '')}"
+            yrs = [int(y) for y in re.findall(r"\b(199\d|20\d\d)\b", yr_blob)]
+            if len(yrs) >= 2:
+                edu_pairs.append((yrs[0], yrs[-1]))
+                earliest_edu_start = min(earliest_edu_start, yrs[0]) if earliest_edu_start else yrs[0]
+            elif len(yrs) == 1:
+                earliest_edu_start = min(earliest_edu_start, yrs[0]) if earliest_edu_start else yrs[0]
+
+        # 1. Inspect structured YAML experience entries first when available
+        exp_list = pd.get("experience") or []
+        if isinstance(exp_list, list) and exp_list:
+            real_exp_lines: List[str] = []
+            for entry in exp_list:
+                if not isinstance(entry, dict):
+                    continue
+                comp = str(entry.get("company", "")).strip()
+                role = str(entry.get("role", "")).strip()
+                per = entry.get("period", {})
+                per_str = per.get("display", "") if isinstance(per, dict) else str(per or "")
+                # Skip legacy fallback placeholder if it mirrors graduation start year
+                if comp.lower() in {"technical experience", "enterprise technology"} and earliest_edu_start:
+                    p_yrs = [int(y) for y in re.findall(r"\b(20\d\d|199\d)\b", per_str)]
+                    if p_yrs and p_yrs[0] <= earliest_edu_start:
+                        continue
+                if per_str:
+                    real_exp_lines.append(f"{role} - {comp}\n{per_str}")
+            if real_exp_lines:
+                exp_from_yaml = cls.compute_work_experience_years(
+                    "## Work Experience\n" + "\n".join(real_exp_lines),
+                    exclude_year_pairs=edu_pairs,
+                )
+                if exp_from_yaml is not None:
+                    return exp_from_yaml
+
+        # 2. Compute from raw/rendered markdown Work Experience section
+        exp_from_doc = cls.compute_work_experience_years(doc_text or "", exclude_year_pairs=edu_pairs)
+        if exp_from_doc is not None:
+            return exp_from_doc
+
+        # 3. Fallback to explicit years stated inside Professional Summary (avoids stale 7.0 in YAML meta)
+        sum_obj = pd.get("summaries") or {}
+        sum_blob = " ".join(str(v) for v in sum_obj.values()) if isinstance(sum_obj, dict) else ""
+        sections = cls._split_into_sections(doc_text or "")
+        sum_blob = f"{sum_blob} {sections.get('summary', '')}"
+        m_sum = re.search(r"\b(\d+(?:\.\d+)?)\+?\s*years?\s*(?:of\s+)?(?:production\s+|industry\s+|software\s+|ai\s+)?experience\b", sum_blob, re.I)
+        if m_sum:
+            val = float(m_sum.group(1))
+            if 0.5 <= val <= 30.0:
+                return val
+
+        return None
 
     @classmethod
     def _deterministic_parse(cls, text: str, default_name: str) -> Dict[str, Any]:
@@ -585,7 +705,7 @@ class DocumentProfileAnalyzer:
             exp_entries = [{
                 "company": "Technical Experience",
                 "role": default_title,
-                "period": {"display": f"{int(2026 - exp_years)} - Present"},
+                "period": {"display": ""},
                 "summary": f"Professional software engineering experience across production systems.",
                 "bullets": [l.strip().lstrip("•-*– ") for l in lines if l.strip().startswith(("•", "-", "*", "–")) and len(l.strip()) > 20][:6]
             }]
@@ -716,6 +836,7 @@ Analyze this raw candidate document and extract ALL sections into JSON matching 
     "name": "Candidate Full Name",
     "professional_title": "Current / Target Title",
     "sub_title": "Core specialization or tagline",
+    "experience_years": 3.5,
     "location": "City, Country",
     "contact": {{
       "email": "candidate@email.com",

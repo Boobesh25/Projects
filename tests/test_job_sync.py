@@ -348,3 +348,154 @@ def test_cloud_sync_worker_crawl4ai_dispatch_logic():
             assert res[0]["title"] == "AI Developer"
 
 
+@pytest.mark.asyncio
+async def test_linkedin_broad_tech_queries_and_pagination():
+    """Verify LinkedIn ingestion covers broad tech titles (AI Engineer, ML, Python, Full Stack, Data, Platform) and paginates."""
+    from core.job_sync_service import JobSyncEngine
+    from unittest.mock import patch, MagicMock
+
+    for expected in ("AI Engineer", "Machine Learning Engineer", "Python Developer", "Full Stack Engineer", "Data Engineer", "Platform Engineer"):
+        assert expected in JobSyncEngine.LINKEDIN_TECH_QUERIES
+
+    # Provide 12 cards on page 1 (triggers page 2 fetch), plus 1 card on page 2 (<10 stops cleanly)
+    cards_p1 = "".join(
+        f"""<li>
+            <h3 class="base-search-card__title">AI Engineer</h3>
+            <h4 class="base-search-card__subtitle">Cisco{'' if i == 0 else f' {i}'}</h4>
+            <a class="base-card__full-link" href="https://in.linkedin.com/jobs/view/ai-engineer-at-cisco-44900000{i:02d}?position=1">link</a>
+            <span class="job-search-card__location">Bengaluru, Karnataka, India</span>
+            <time datetime="2026-12-01">1 week ago</time>
+        </li>"""
+        for i in range(12)
+    )
+    cards_p2 = """
+    <li>
+        <h3 class="base-search-card__title">Platform Engineer</h3>
+        <h4 class="base-search-card__subtitle">Datadog</h4>
+        <a class="base-card__full-link" href="https://in.linkedin.com/jobs/view/platform-engineer-at-datadog-4490009999?position=2">link</a>
+        <span class="job-search-card__location">Bengaluru, India</span>
+        <time datetime="2026-12-02">3 days ago</time>
+    </li>
+    <li>
+        <h3 class="base-search-card__title">Senior Talent Acquisition Specialist</h3>
+        <h4 class="base-search-card__subtitle">NoiseCorp</h4>
+        <a class="base-card__full-link" href="https://in.linkedin.com/jobs/view/recruiter-4490008888?position=3">link</a>
+        <span class="job-search-card__location">Mumbai, India</span>
+    </li>
+    """
+
+    requested_urls = []
+
+    def fake_get(url, headers=None, timeout=8):
+        requested_urls.append(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        if "/jobPosting/4490008888" in url:
+            resp.text = "<div class='show-more-less-html__markup'>No real JD</div>"
+        elif "/jobPosting/" in url:
+            resp.text = (
+                "<div class='show-more-less-html__markup'>"
+                "<p>Responsibilities: Architect distributed Python, FastAPI, LangGraph, and Kubernetes "
+                "microservices for enterprise AI workloads across cloud environments.</p>"
+                "<p>Requirements: 3+ years of software engineering experience with PostgreSQL, "
+                "Docker, CI/CD pipelines, and production observability systems.</p>"
+                "</div>"
+            )
+        elif "keywords=AI%20Engineer" in url and "location=India" in url:
+            resp.text = f"<ul>{cards_p1 if 'start=0' in url else cards_p2}</ul>"
+        else:
+            resp.text = "<ul></ul>"
+        return resp
+
+    with patch("core.job_sync_service.requests.get", side_effect=fake_get):
+        items = await JobSyncEngine._crawl_linkedin_past_month(max_pages=2)
+
+    titles_comps = {(it["company_name"], it["title"]) for it in items}
+    assert ("Cisco", "AI Engineer") in titles_comps
+    assert ("Datadog", "Platform Engineer") in titles_comps
+    assert not any(it["title"] == "Senior Talent Acquisition Specialist" for it in items)
+    assert all("Active technical requisition posted on LinkedIn" not in it["raw_description"] for it in items)
+    assert any("keywords=AI%20Engineer" in u and "start=25" in u for u in requested_urls)
+
+
+def test_upsert_jobs_rejects_dummy_jd_and_scraping_noise():
+    """Verify _upsert_jobs blocks dummy placeholders, cookie banners, 404 pages, nav dumps, and OPP-* stubs."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from core.job_sync_service import JobSyncEngine
+
+    mock_session = AsyncMock()
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = None
+    mock_session.execute.return_value = mock_result
+    mock_session.flush = AsyncMock()
+    mock_session.commit = AsyncMock()
+
+    candidate_jobs = [
+        # Authentic substantive JD (with HTML markup that should be cleaned cleanly before DB store)
+        {
+            "job_id": "GH-VALID-900",
+            "company_name": "Databricks",
+            "title": "AI Platform Engineer",
+            "location": "Bengaluru, India",
+            "work_mode": "Hybrid",
+            "url": "https://boards.greenhouse.io/databricks/jobs/900",
+            "raw_description": (
+                "<p>We use cookies to improve your browsing experience. Accept All Cookies</p>"
+                "<h3>Responsibilities</h3>"
+                "<ul><li>Build distributed Python and FastAPI microservices handling high-throughput AI inference workloads.</li>"
+                "<li>Deploy Kubernetes operators, Terraform infrastructure, and OpenTelemetry observability stacks across AWS and Azure.</li></ul>"
+                "<h3>Requirements</h3>"
+                "<p>3+ years of software engineering experience with Python, Docker, PostgreSQL, and distributed systems.</p>"
+            ),
+        },
+        # Dummy LinkedIn stub
+        {
+            "job_id": "LI-DUMMY-1",
+            "company_name": "Cisco",
+            "title": "AI Engineer",
+            "location": "Bengaluru, India",
+            "url": "https://www.linkedin.com/jobs/view/999000111",
+            "raw_description": "AI Engineer at Cisco. Active technical requisition posted on LinkedIn Jobs within the past 30 days.",
+        },
+        # Unuseful cookie / themeOptions noise dump
+        {
+            "job_id": "UNI-JUNK-2",
+            "company_name": "NoiseCorp",
+            "title": "Backend Engineer",
+            "location": "Bengaluru, India",
+            "url": "https://careers.noisecorp.example/jobs/2",
+            "raw_description": "themeOptions { primary: '#fff' } We use cookies Accept All Cookies Modify Cookie Preferences Privacy Policy All Rights Reserved",
+        },
+        # Error / login-wall scrape
+        {
+            "job_id": "UNI-404-3",
+            "company_name": "BrokenSite",
+            "title": "MLOps Engineer",
+            "location": "Remote",
+            "url": "https://careers.broken.example/jobs/3",
+            "raw_description": "404 Not Found - This job is no longer available or you must sign in to apply. Please verify you are a human.",
+        },
+        # OPP-* catalog placeholder
+        {
+            "job_id": "OPP-12345",
+            "company_name": "MockCo",
+            "title": "Software Systems Engineer",
+            "location": "Bengaluru, India",
+            "url": "https://careers.mock.example/jobs",
+            "raw_description": "Active opportunity for Engineering professionals at MockCo. Monitored across official Career Portal, LinkedIn, and Naukri.",
+        },
+    ]
+
+    inserted = asyncio.run(JobSyncEngine._upsert_jobs(mock_session, candidate_jobs))
+    assert inserted == 1
+    assert mock_session.add.call_count == 1
+    saved_job = mock_session.add.call_args[0][0]
+    assert saved_job.job_id == "GH-VALID-900"
+    assert "We use cookies" not in saved_job.raw_description
+    assert "<h3>" not in saved_job.raw_description
+    assert "Python" in saved_job.raw_description
+
+
+
+
