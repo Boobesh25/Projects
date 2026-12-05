@@ -12,9 +12,11 @@ jobs:
   trigger-sync:
     name: Dispatch Background Job Ingestion
     runs-on: ubuntu-latest
+    env:
+      HAS_SERVER_HOST: ${{ secrets.SERVER_HOST != '' }}
     steps:
       - name: Dispatch Job Sync via GCP VM SSH
-        if: ${{ secrets.SERVER_HOST != '' }}
+        if: env.HAS_SERVER_HOST == 'true'
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.SERVER_HOST }}
@@ -65,7 +67,7 @@ jobs:
             fi
 
       - name: Fallback HTTP Sync Dispatch
-        if: ${{ secrets.SERVER_HOST == '' }}
+        if: env.HAS_SERVER_HOST != 'true'
         env:
           API_URL: ${{ secrets.API_BASE_URL || '' }}
           SYNC_SECRET: ${{ secrets.JOB_SYNC_SECRET || 'jobradar_sync_secret_dev_2026' }}
