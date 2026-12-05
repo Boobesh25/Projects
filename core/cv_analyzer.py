@@ -282,6 +282,11 @@ class DocumentProfileAnalyzer:
         then falling back to explicit Summary tenure statements (e.g. '3+ years') before stale metadata.
         """
         pd = prof_dict or {}
+        edu_noise_pat = re.compile(
+            r"\b(?:b\.?sc|m\.?sc|b\.?tech|m\.?tech|b\.?c\.?a|m\.?c\.?a|b\.?com|m\.?com|b\.?b\.?a|m\.?b\.?a|b\.?e\b|m\.?e\b|ph\.?d|"
+            r"bachelor|master|university|college|correspondance|correspondence|school|diploma|polytechnic|institute|academy)\b",
+            re.I,
+        )
         edu_pairs: List[Tuple[int, int]] = []
         earliest_edu_start: Optional[int] = None
         for ed in (pd.get("education") or []):
@@ -297,6 +302,7 @@ class DocumentProfileAnalyzer:
 
         # 1. Inspect structured YAML experience entries first when available
         exp_list = pd.get("experience") or []
+        has_misclassified_edu_exp = False
         if isinstance(exp_list, list) and exp_list:
             real_exp_lines: List[str] = []
             for entry in exp_list:
@@ -306,6 +312,15 @@ class DocumentProfileAnalyzer:
                 role = str(entry.get("role", "")).strip()
                 per = entry.get("period", {})
                 per_str = per.get("display", "") if isinstance(per, dict) else str(per or "")
+                # Track legacy education entries misclassified under experience
+                if edu_noise_pat.search(f"{comp} {role}"):
+                    has_misclassified_edu_exp = True
+                    p_yrs = [int(y) for y in re.findall(r"\b(199\d|20\d\d)\b", per_str)]
+                    if len(p_yrs) >= 2:
+                        edu_pairs.append((p_yrs[0], p_yrs[-1]))
+                    if p_yrs:
+                        earliest_edu_start = min(earliest_edu_start, p_yrs[0]) if earliest_edu_start else p_yrs[0]
+                    continue
                 # Skip legacy fallback placeholder if it mirrors graduation start year
                 if comp.lower() in {"technical experience", "enterprise technology"} and earliest_edu_start:
                     p_yrs = [int(y) for y in re.findall(r"\b(20\d\d|199\d)\b", per_str)]
@@ -336,6 +351,16 @@ class DocumentProfileAnalyzer:
             val = float(m_sum.group(1))
             if 0.5 <= val <= 30.0:
                 return val
+
+        # 4. Never fall back to legacy degree-inflated experience_years (e.g. 2026 - 2019 = 7.0)
+        try:
+            raw_meta_exp = float((pd.get("candidate") or {}).get("experience_years", 0) or 0)
+        except Exception:
+            raw_meta_exp = 0.0
+        if (earliest_edu_start or has_misclassified_edu_exp) and raw_meta_exp > 0:
+            now_yr = datetime.now().year
+            if earliest_edu_start and abs(raw_meta_exp - (now_yr - earliest_edu_start)) <= 1.0:
+                return 3.0
 
         return None
 

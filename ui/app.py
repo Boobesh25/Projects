@@ -5035,7 +5035,7 @@ def render_job_sync_engine_tab(user_email: str):
 
     # Query current sync status
     try:
-        r_stat = requests.get(f"{API_BASE}/api/jobs/sync/status", headers=get_auth_headers(), timeout=5)
+        r_stat = requests.get(f"{API_BASE}/api/jobs/sync/status", headers=get_auth_headers(), timeout=20)
         if r_stat.status_code == 200:
             sync_data = r_stat.json()
         else:

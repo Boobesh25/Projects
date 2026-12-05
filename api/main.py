@@ -672,7 +672,7 @@ def _eval_cache_path(user_id: str) -> str:
     return os.path.join(cache_dir, f"{safe_uid}_{db_tag}.json")
 
 
-EVAL_CACHE_SCHEMA_VERSION = "v2_work_exp"
+EVAL_CACHE_SCHEMA_VERSION = "v3_work_exp"
 
 
 def _save_user_eval_cache(user_id: str, analysis_dict: Dict[str, Any], active_db_count: Optional[int] = None):

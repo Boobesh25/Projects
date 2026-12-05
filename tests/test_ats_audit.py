@@ -577,6 +577,28 @@ education:
     assert ctx["matcher"].candidate_exp_years <= 4.0
     assert ctx["matcher"].candidate_exp_years != 7.0
 
+    # 3. Legacy YAML where B.Sc / M.Sc were misclassified under experience with experience_years: 7.0
+    misclassified_yaml = """
+candidate:
+  name: Boobesh S
+  professional_title: Software Engineer
+  experience_years: 7.0
+experience:
+  - company: B.Sc Computer Science
+    role: Mar Gregorios College of Arts & Science
+    period:
+      display: 2019 - 2022
+    bullets:
+      - Designed multi-agent AI workflows
+  - company: M.Sc Cyber Forensic
+    role: University of Madras
+    period:
+      display: 2022 - 2024
+"""
+    ctx2 = ProATSAuditEngine.prepare_candidate_context("", misclassified_yaml)
+    assert ctx2["matcher"].candidate_exp_years == 3.0
+
+
 
 
 

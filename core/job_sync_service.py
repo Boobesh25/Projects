@@ -1286,20 +1286,34 @@ class JobSyncEngine:
     @classmethod
     async def _purge_dummy_and_corrupted_jobs(cls, session: AsyncSession) -> int:
         """Removes legacy dummy placeholder stubs, cookie/nav dumps, and invalid-title rows from DB."""
-        rows = (await session.execute(select(CompanyJob))).scalars().all()
-        bad_ids: List[str] = []
-        for row in rows:
-            jc = (row.job_id or "").strip()
-            if jc.startswith("OPP-") or jc == "NO-ROLE-FOUND":
-                bad_ids.append(row.id)
-                continue
-            ok_jd, _, _ = JobDescriptionFormatter.validate_authentic_jd(
-                row.raw_description or "", row.title or "", row.company_name or ""
+        rows = (
+            await session.execute(
+                select(
+                    CompanyJob.id,
+                    CompanyJob.job_id,
+                    CompanyJob.title,
+                    CompanyJob.company_name,
+                    CompanyJob.raw_description,
+                )
             )
-            ok_tech, _ = TechRoleClassifier.is_technical_role(row.title or "", row.raw_description or "")
-            if not ok_jd or not ok_tech:
-                bad_ids.append(row.id)
+        ).all()
 
+        def _scan_bad(records) -> List[str]:
+            ids: List[str] = []
+            for row_id, jc_raw, title_raw, comp_raw, desc_raw in records:
+                jc = (jc_raw or "").strip()
+                if jc.startswith("OPP-") or jc == "NO-ROLE-FOUND":
+                    ids.append(row_id)
+                    continue
+                ok_jd, _, _ = JobDescriptionFormatter.validate_authentic_jd(
+                    desc_raw or "", title_raw or "", comp_raw or ""
+                )
+                ok_tech, _ = TechRoleClassifier.is_technical_role(title_raw or "", desc_raw or "")
+                if not ok_jd or not ok_tech:
+                    ids.append(row_id)
+            return ids
+
+        bad_ids = await asyncio.to_thread(_scan_bad, rows)
         if not bad_ids:
             return 0
         await session.execute(delete(CompanyJob).where(CompanyJob.id.in_(bad_ids)))
