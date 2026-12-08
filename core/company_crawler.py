@@ -14,7 +14,7 @@ import asyncio
 from datetime import datetime, date, timezone
 from typing import List, Dict, Any, Optional, Tuple, Callable
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, insert
 
 try:
     from core.db_models import CompanyJob, AnalysisJobResult
@@ -1074,6 +1074,7 @@ class CompanyService:
         profile_yaml_str: str,
         cand_ctx: Dict[str, Any],
         candidate_domain: Optional[str],
+        compact_divergent: bool = False,
     ) -> List[Tuple[Dict[str, Any], str]]:
         """Evaluates a batch of plain job snapshots synchronously inside a worker thread."""
         import urllib.parse
@@ -1181,10 +1182,6 @@ class CompanyService:
                 precomputed_context=cand_ctx,
                 parsed_jd_override=parsed_jd_override,
             )
-            pro_review_md = ProATSAuditEngine._build_deterministic_pro_review(pro_rep)
-            pro_rep["ai_pro_review_markdown"] = pro_review_md
-            pro_rep["audit_engine"] = "Pro ATS Engine"
-
             pro_score = float(pro_rep["overall_score"])
             ko_checks = pro_rep.get("knockout_checks", [])
             knockout_passed = all(g.get("status") != "FAIL" for g in ko_checks)
@@ -1217,6 +1214,17 @@ class CompanyService:
                 match_cat = "Role Matches, JD Too Wide"
                 suggestion = "Skill has to be improved"
                 bucket_key = "divergent"
+
+            if compact_divergent and bucket_key == "divergent":
+                pro_review_md = (
+                    f"### Pro ATS Verdict: {pro_score}% ({pro_rep.get('verdict') or ats_verdict})\n"
+                    f"- Target Domain: **{job_dom}** | Missing Mandatory: {', '.join((pro_rep.get('missing_must_haves') or [])[:4]) or 'None'}\n"
+                    f"- Open Role Match Studio for full interactive line-by-line review."
+                )
+            else:
+                pro_review_md = ProATSAuditEngine._build_deterministic_pro_review(pro_rep)
+            pro_rep["ai_pro_review_markdown"] = pro_review_md
+            pro_rep["audit_engine"] = "Pro ATS Engine"
 
             m_missing = pro_rep.get("missing_must_haves", [])
             n_missing = pro_rep.get("missing_nice_to_have_skills", pro_rep.get("missing_nice_to_haves", []))
@@ -1264,6 +1272,7 @@ class CompanyService:
             if not action_plan:
                 action_plan.append(f"All knockout gates passed ({pro_score}% Pro ATS). Tailor headline metrics specifically for {c_name}.")
 
+            findings_cap = 4 if (compact_divergent and bucket_key == "divergent") else 6
             compact_findings = [
                 {
                     "id": f.get("id"),
@@ -1276,7 +1285,7 @@ class CompanyService:
                     "recommendation": f.get("recommendation"),
                     "estimated_gain": f.get("estimated_gain"),
                 }
-                for f in (pro_rep.get("findings") or [])[:15]
+                for f in (pro_rep.get("findings") or [])[:findings_cap]
             ]
 
             record_item = {
@@ -1303,7 +1312,6 @@ class CompanyService:
                 "lag_skills": all_missing,
                 "framing_opportunities": framing_opps,
                 "skills_required": all_skills_list,
-                "raw_markdown": full_jd,
                 "raw_description": full_jd,
                 "suggestion": suggestion,
                 "tailoring_tip": tip,
@@ -1436,7 +1444,6 @@ class CompanyService:
                 "lag_skills": syn_rep.get("missing_must_haves", []),
                 "framing_opportunities": syn_rep.get("framing_opportunities", []),
                 "skills_required": skills_sample,
-                "raw_markdown": syn_jd,
                 "raw_description": syn_jd,
                 "suggestion": "Apply Directly",
                 "tailoring_tip": f"Active target requisition for {c_clean}. Review open roles across Career Portal, LinkedIn, and Naukri.",
@@ -1549,7 +1556,14 @@ class CompanyService:
         no_openings: List[Dict[str, Any]] = []
         all_results: List[Dict[str, Any]] = []
 
-        total_jobs = len(jobs)
+        job_snapshots = [cls._snapshot_job_for_analysis(j) for j in jobs]
+        total_jobs = len(job_snapshots)
+        del jobs
+        try:
+            session.expunge_all()
+        except Exception:
+            pass
+
         if progress_callback:
             res_cb = progress_callback({
                 "stage": f"Initialized Pro ATS Audit across {total_jobs} position(s)...",
@@ -1566,6 +1580,7 @@ class CompanyService:
                 await res_cb
 
         batch_size = 5 if total_jobs <= 40 else 20
+        compact_bulk = total_jobs > 100
         buckets = {
             "exact_matches": exact_matches,
             "action_needed": action_needed,
@@ -1575,7 +1590,7 @@ class CompanyService:
 
         for batch_start in range(0, total_jobs, batch_size):
             batch_end = min(batch_start + batch_size, total_jobs)
-            snapshots = [cls._snapshot_job_for_analysis(j) for j in jobs[batch_start:batch_end]]
+            snapshots = job_snapshots[batch_start:batch_end]
             evaluated_batch = await asyncio.to_thread(
                 cls._evaluate_job_snapshots_batch,
                 snapshots,
@@ -1585,6 +1600,7 @@ class CompanyService:
                 profile_yaml_str,
                 cand_ctx,
                 candidate_domain,
+                compact_bulk,
             )
 
             batch_items: List[Dict[str, Any]] = []
@@ -1659,34 +1675,34 @@ class CompanyService:
         divergent.sort(key=lambda x: x.get("ats_score", 0), reverse=True)
         all_results.sort(key=lambda x: x.get("ats_score", 0), reverse=True)
 
-        # Clear and persist AnalysisJobResult for this specific user in PostgreSQL
+        # Clear and persist AnalysisJobResult for this specific user in PostgreSQL via bulk insert
         try:
             del_stmt = delete(AnalysisJobResult).where(AnalysisJobResult.user_id == user_id)
             await session.execute(del_stmt)
 
-            ajr_objects = [
-                AnalysisJobResult(
-                    user_id=user_id,
-                    job_id=item["db_job_id"],
-                    match_score=item["match_score"],
-                    match_category=item["match_category"],
-                    experience_fit=item["experience_fit"],
-                    matched_skills=item["matched_skills"],
-                    lag_skills=item["lag_skills"],
-                    suggestion=item["suggestion"],
-                    tailoring_tip=item["tailoring_tip"]
-                )
+            ajr_rows = [
+                {
+                    "user_id": user_id,
+                    "job_id": item["db_job_id"],
+                    "match_score": item["match_score"],
+                    "match_category": item["match_category"],
+                    "experience_fit": item["experience_fit"],
+                    "matched_skills": item["matched_skills"],
+                    "lag_skills": item["lag_skills"],
+                    "suggestion": item["suggestion"],
+                    "tailoring_tip": item["tailoring_tip"],
+                }
                 for item in all_results
                 if item.get("db_job_id")
             ]
-            if ajr_objects:
-                session.add_all(ajr_objects)
+            for c_start in range(0, len(ajr_rows), 500):
+                await session.execute(insert(AnalysisJobResult), ajr_rows[c_start:c_start + 500])
             await session.commit()
         except Exception:
             pass
 
         return {
-            "total_analyzed": len(jobs) if not selected_companies else len(all_results),
+            "total_analyzed": total_jobs if not selected_companies else len(all_results),
             "exact_matches_count": len(exact_matches),
             "action_needed_count": len(action_needed),
             "cross_domain_count": len(cross_domain),

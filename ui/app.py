@@ -2080,9 +2080,12 @@ def _load_cached_analysis_state(include_results: bool = True) -> Dict[str, Any]:
     """Queries /api/analyze/cached for today's cached evaluation & newly synced jobs delta."""
     active_api = st.session_state.get("api_base_url", API_BASE).rstrip("/")
     try:
+        req_params = {"include_results": "true" if include_results else "false"}
+        if include_results:
+            req_params["compact"] = "true"
         r = requests.get(
             f"{active_api}/api/analyze/cached",
-            params={"include_results": "true" if include_results else "false"},
+            params=req_params,
             headers=get_auth_headers(),
             timeout=30,
         )
@@ -2102,7 +2105,14 @@ def _load_cached_analysis_state(include_results: bool = True) -> Dict[str, Any]:
         }
         st.session_state["analysis_cache_meta"] = meta
         if include_results and data.get("has_cached_results") and isinstance(data.get("results"), dict):
-            st.session_state.analysis_results = data["results"]
+            raw_res = data["results"]
+            if "exact_matches" not in raw_res and "all_results" in raw_res:
+                st.session_state.analysis_results = _rebuild_analysis_buckets(
+                    raw_res.get("all_results") or [],
+                    total_override=raw_res.get("total_analyzed"),
+                )
+            else:
+                st.session_state.analysis_results = raw_res
             st.session_state["bg_analysis_running"] = False
             st.session_state["bg_analysis_error"] = None
         if meta["status"] == "RUNNING":

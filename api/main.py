@@ -662,7 +662,7 @@ async def add_custom_company(
 
 _BACKGROUND_ANALYSIS_STATE: Dict[str, Dict[str, Any]] = {}
 _BACKGROUND_ANALYSIS_TASKS: Dict[str, asyncio.Task] = {}
-_USER_EVAL_MEM_CACHE: Dict[str, Dict[str, Any]] = {}
+_USER_EVAL_META_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def _eval_cache_path(user_id: str) -> str:
@@ -675,7 +675,7 @@ def _eval_cache_path(user_id: str) -> str:
     return os.path.join(cache_dir, f"{safe_uid}_{db_tag}.json")
 
 
-EVAL_CACHE_SCHEMA_VERSION = "v3_work_exp"
+EVAL_CACHE_SCHEMA_VERSION = "v4_compact_gz"
 
 
 def _eval_cache_gz_path(user_id: str) -> str:
@@ -712,6 +712,45 @@ def _extract_meta_dict(data: Dict[str, Any]) -> Dict[str, Any]:
         "evaluated_date": data.get("evaluated_date"),
         "evaluated_db_job_ids": data.get("evaluated_db_job_ids") or [],
         "active_jobs_at_eval": data.get("active_jobs_at_eval", 0),
+        "summary_counts": data.get("summary_counts") or {},
+    }
+
+
+def _rebuild_buckets_from_all_results(res_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebuilds exact/action/cross/divergent bucket lists by reference from all_results."""
+    all_res = res_dict.get("all_results") or []
+    if (
+        res_dict.get("exact_matches") is not None
+        and res_dict.get("action_needed") is not None
+        and res_dict.get("cross_domain") is not None
+        and res_dict.get("divergent") is not None
+    ):
+        return res_dict
+    exact_matches, action_needed, cross_domain, divergent, no_openings = [], [], [], [], []
+    for it in all_res:
+        cat = it.get("match_category", "")
+        score = float(it.get("ats_score") or it.get("match_score") or 0)
+        if it.get("is_cross_domain") or cat == "Cross-Domain Opportunity":
+            cross_domain.append(it)
+        elif cat == "Exact Match" or score >= 75.0:
+            exact_matches.append(it)
+        elif cat == "Action Needed" or score >= 60.0:
+            action_needed.append(it)
+        else:
+            divergent.append(it)
+    return {
+        "total_analyzed": res_dict.get("total_analyzed", len(all_res)),
+        "exact_matches_count": res_dict.get("exact_matches_count", len(exact_matches)),
+        "action_needed_count": res_dict.get("action_needed_count", len(action_needed)),
+        "cross_domain_count": res_dict.get("cross_domain_count", len(cross_domain)),
+        "divergent_count": res_dict.get("divergent_count", len(divergent)),
+        "no_openings_count": res_dict.get("no_openings_count", len(no_openings)),
+        "exact_matches": exact_matches,
+        "action_needed": action_needed,
+        "cross_domain": cross_domain,
+        "divergent": divergent,
+        "no_openings": res_dict.get("no_openings") or no_openings,
+        "all_results": all_res,
     }
 
 
@@ -742,18 +781,33 @@ def _save_user_eval_cache(user_id: str, analysis_dict: Dict[str, Any], active_db
     now_dt = utc_now_naive()
     all_res = analysis_dict.get("all_results") or []
     eval_db_ids = [str(it["db_job_id"]) for it in all_res if it.get("db_job_id")]
+    summary_counts = {
+        "total_analyzed": int(analysis_dict.get("total_analyzed", len(all_res))),
+        "exact_matches_count": int(analysis_dict.get("exact_matches_count", 0)),
+        "action_needed_count": int(analysis_dict.get("action_needed_count", 0)),
+        "cross_domain_count": int(analysis_dict.get("cross_domain_count", 0)),
+        "divergent_count": int(analysis_dict.get("divergent_count", 0)),
+        "no_openings_count": int(analysis_dict.get("no_openings_count", 0)),
+    }
     meta_payload = {
         "cache_version": EVAL_CACHE_SCHEMA_VERSION,
         "evaluated_at": now_dt.isoformat(),
         "evaluated_date": now_dt.date().isoformat(),
         "evaluated_db_job_ids": eval_db_ids,
         "active_jobs_at_eval": active_db_count if active_db_count is not None else len(eval_db_ids),
+        "summary_counts": summary_counts,
+    }
+    # Store deduplicated all_results only (never duplicate all items into 4 bucket lists on disk)
+    compact_results = {
+        **summary_counts,
+        "no_openings": analysis_dict.get("no_openings") or [],
+        "all_results": all_res,
     }
     payload = {
         **meta_payload,
-        "results": analysis_dict,
+        "results": compact_results,
     }
-    _USER_EVAL_MEM_CACHE[user_id] = payload
+    _USER_EVAL_META_CACHE[user_id] = meta_payload
     try:
         meta_bytes = json.dumps(meta_payload).encode("utf-8")
         gz_bytes = gzip.compress(json.dumps(payload).encode("utf-8"), compresslevel=3)
@@ -769,13 +823,9 @@ def _save_user_eval_cache(user_id: str, analysis_dict: Dict[str, Any], active_db
         pass
 
 
-def _load_user_eval_cache(user_id: str) -> Optional[Dict[str, Any]]:
+def _load_user_eval_cache(user_id: str, rebuild_buckets: bool = True) -> Optional[Dict[str, Any]]:
     import json
     import gzip
-    mem = _USER_EVAL_MEM_CACHE.get(user_id)
-    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
-        return mem
-
     gz_path = _eval_cache_gz_path(user_id)
     raw_path = _eval_cache_path(user_id)
     data = None
@@ -787,13 +837,16 @@ def _load_user_eval_cache(user_id: str) -> Optional[Dict[str, Any]]:
             with open(raw_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         if isinstance(data, dict) and data.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and data.get("results"):
-            _USER_EVAL_MEM_CACHE[user_id] = data
+            meta_dict = _extract_meta_dict(data)
+            _USER_EVAL_META_CACHE[user_id] = meta_dict
             meta_path = _eval_meta_path(user_id)
             if not os.path.exists(meta_path):
                 try:
-                    _write_bytes_atomic(meta_path, json.dumps(_extract_meta_dict(data)).encode("utf-8"))
+                    _write_bytes_atomic(meta_path, json.dumps(meta_dict).encode("utf-8"))
                 except Exception:
                     pass
+            if rebuild_buckets:
+                data["results"] = _rebuild_buckets_from_all_results(data["results"])
             return data
     except Exception:
         pass
@@ -801,17 +854,18 @@ def _load_user_eval_cache(user_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _load_user_eval_meta(user_id: str) -> Optional[Dict[str, Any]]:
-    """Loads lightweight eval metadata (<100KB) without parsing full multi-MB results."""
+    """Loads lightweight eval metadata (<120KB) without parsing full results."""
     import json
-    mem = _USER_EVAL_MEM_CACHE.get(user_id)
-    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
-        return _extract_meta_dict(mem)
-
     gz_path = _eval_cache_gz_path(user_id)
     raw_path = _eval_cache_path(user_id)
     has_payload_file = os.path.exists(gz_path) or os.path.exists(raw_path)
     if not has_payload_file:
+        _USER_EVAL_META_CACHE.pop(user_id, None)
         return None
+
+    mem_meta = _USER_EVAL_META_CACHE.get(user_id)
+    if isinstance(mem_meta, dict) and mem_meta.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem_meta.get("evaluated_at"):
+        return mem_meta
 
     meta_path = _eval_meta_path(user_id)
     if os.path.exists(meta_path):
@@ -819,6 +873,7 @@ def _load_user_eval_meta(user_id: str) -> Optional[Dict[str, Any]]:
             with open(meta_path, "r", encoding="utf-8") as f:
                 meta = json.load(f)
             if isinstance(meta, dict) and meta.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and meta.get("evaluated_at"):
+                _USER_EVAL_META_CACHE[user_id] = meta
                 return meta
         except Exception:
             pass
@@ -826,27 +881,25 @@ def _load_user_eval_meta(user_id: str) -> Optional[Dict[str, Any]]:
     if os.path.exists(raw_path):
         prefix_meta = _extract_eval_meta_prefix(raw_path)
         if prefix_meta:
+            _USER_EVAL_META_CACHE[user_id] = prefix_meta
             try:
                 _write_bytes_atomic(meta_path, json.dumps(prefix_meta).encode("utf-8"))
             except Exception:
                 pass
             return prefix_meta
 
-    full = _load_user_eval_cache(user_id)
+    full = _load_user_eval_cache(user_id, rebuild_buckets=False)
     return _extract_meta_dict(full) if full else None
 
 
-async def _load_user_eval_cache_async(user_id: str) -> Optional[Dict[str, Any]]:
-    mem = _USER_EVAL_MEM_CACHE.get(user_id)
-    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
-        return mem
-    return await asyncio.to_thread(_load_user_eval_cache, user_id)
+async def _load_user_eval_cache_async(user_id: str, rebuild_buckets: bool = True) -> Optional[Dict[str, Any]]:
+    return await asyncio.to_thread(_load_user_eval_cache, user_id, rebuild_buckets)
 
 
 async def _load_user_eval_meta_async(user_id: str) -> Optional[Dict[str, Any]]:
-    mem = _USER_EVAL_MEM_CACHE.get(user_id)
-    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
-        return _extract_meta_dict(mem)
+    mem_meta = _USER_EVAL_META_CACHE.get(user_id)
+    if isinstance(mem_meta, dict) and mem_meta.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem_meta.get("evaluated_at"):
+        return mem_meta
     return await asyncio.to_thread(_load_user_eval_meta, user_id)
 
 
@@ -855,7 +908,7 @@ async def _save_user_eval_cache_async(user_id: str, analysis_dict: Dict[str, Any
 
 
 def _invalidate_user_eval_cache(user_id: str):
-    _USER_EVAL_MEM_CACHE.pop(user_id, None)
+    _USER_EVAL_META_CACHE.pop(user_id, None)
     for path in (_eval_cache_path(user_id), _eval_cache_gz_path(user_id), _eval_meta_path(user_id)):
         try:
             if os.path.exists(path):
@@ -981,6 +1034,9 @@ async def _execute_background_pro_analysis(
 
         if _is_full_all_request(req):
             await _save_user_eval_cache_async(user_id, final_dict)
+        del final_dict
+        import gc
+        gc.collect()
     except asyncio.CancelledError:
         cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
         if cur and cur.get("task_id") == task_id:
@@ -997,6 +1053,7 @@ async def _execute_background_pro_analysis(
 @app.get("/api/analyze/cached")
 async def get_cached_analysis_and_freshness(
     include_results: bool = Query(True),
+    compact: bool = Query(False),
     user_payload: Dict[str, Any] = Depends(get_current_user_payload),
     session: AsyncSession = Depends(get_db_session)
 ):
@@ -1018,12 +1075,14 @@ async def get_cached_analysis_and_freshness(
             "new_jobs_count": 0,
             "results": None,
         }
+    if cur_bg and cur_bg.get("status") == "COMPLETED" and cur_bg.get("items_stream"):
+        cur_bg["items_stream"] = []
 
     active_rows = (await session.execute(select(CompanyJob.id).where(CompanyJob.is_active == True))).scalars().all()
     active_ids = set(str(r) for r in active_rows)
     active_count = len(active_ids)
 
-    cached = await (_load_user_eval_cache_async(user_id) if include_results else _load_user_eval_meta_async(user_id))
+    cached = await (_load_user_eval_cache_async(user_id, rebuild_buckets=not compact) if include_results else _load_user_eval_meta_async(user_id))
     if cached and (cached.get("results") or not include_results):
         eval_iso = cached.get("evaluated_at")
         eval_today = _is_evaluated_today(eval_iso)
@@ -1099,34 +1158,33 @@ async def start_background_analysis(
     if not req.force and _is_full_all_request(req):
         cached_meta = await _load_user_eval_meta_async(user_id)
         if cached_meta and _is_evaluated_today(cached_meta.get("evaluated_at")):
-            cached = await _load_user_eval_cache_async(user_id)
-            if cached and cached.get("results"):
-                res_dict = cached["results"]
-                _BACKGROUND_ANALYSIS_STATE[user_id] = {
-                    "task_id": "CACHED-TODAY",
-                    "status": "COMPLETED",
-                    "stage": "Loaded today's evaluation cache.",
-                    "current_company": "",
-                    "total": res_dict.get("total_analyzed", 0),
-                    "completed": len(res_dict.get("all_results", [])),
-                    "progress_pct": 100,
-                    "exact_matches_count": res_dict.get("exact_matches_count", 0),
-                    "action_needed_count": res_dict.get("action_needed_count", 0),
-                    "cross_domain_count": res_dict.get("cross_domain_count", 0),
-                    "divergent_count": res_dict.get("divergent_count", 0),
-                    "no_openings_count": res_dict.get("no_openings_count", 0),
-                    "items_stream": list(res_dict.get("all_results", [])),
-                    "error": None,
-                }
-                return {
-                    "task_id": "CACHED-TODAY",
-                    "status": "COMPLETED",
-                    "cached": True,
-                    "stage": "Already evaluated today — serving cached results.",
-                    "total": res_dict.get("total_analyzed", 0),
-                    "completed": len(res_dict.get("all_results", [])),
-                    "progress_pct": 100,
-                }
+            sc = cached_meta.get("summary_counts") or {}
+            tot_cached = int(sc.get("total_analyzed", cached_meta.get("active_jobs_at_eval", 0)))
+            _BACKGROUND_ANALYSIS_STATE[user_id] = {
+                "task_id": "CACHED-TODAY",
+                "status": "COMPLETED",
+                "stage": "Loaded today's evaluation cache.",
+                "current_company": "",
+                "total": tot_cached,
+                "completed": tot_cached,
+                "progress_pct": 100,
+                "exact_matches_count": int(sc.get("exact_matches_count", 0)),
+                "action_needed_count": int(sc.get("action_needed_count", 0)),
+                "cross_domain_count": int(sc.get("cross_domain_count", 0)),
+                "divergent_count": int(sc.get("divergent_count", 0)),
+                "no_openings_count": int(sc.get("no_openings_count", 0)),
+                "items_stream": [],
+                "error": None,
+            }
+            return {
+                "task_id": "CACHED-TODAY",
+                "status": "COMPLETED",
+                "cached": True,
+                "stage": "Already evaluated today — serving cached results.",
+                "total": tot_cached,
+                "completed": tot_cached,
+                "progress_pct": 100,
+            }
 
     prior_task = _BACKGROUND_ANALYSIS_TASKS.get(user_id)
     if prior_task and not prior_task.done():

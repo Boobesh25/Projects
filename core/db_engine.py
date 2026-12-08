@@ -62,7 +62,15 @@ def get_engine():
         if "sqlite" in DATABASE_URL:
             _engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True)
         else:
-            _engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True, pool_recycle=300)
+            _engine = create_async_engine(
+                DATABASE_URL,
+                echo=False,
+                pool_pre_ping=True,
+                pool_recycle=300,
+                pool_size=5,
+                max_overflow=5,
+                connect_args={"timeout": 15, "command_timeout": 30},
+            )
     return _engine
 
 def get_session_factory():

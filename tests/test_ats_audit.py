@@ -625,8 +625,14 @@ def test_eval_cache_sidecar_meta_and_legacy_prefix_scan():
         assert os.path.exists(meta_p)
         assert not os.path.exists(legacy_p)
 
-        # Clear RAM cache and verify metadata loads without reading full gz payload
-        api_main._USER_EVAL_MEM_CACHE.clear()
+        # Clear RAM metadata cache and verify compact gz omits duplicate buckets while meta loads without reading gz
+        api_main._USER_EVAL_META_CACHE.clear()
+        import gzip
+        with gzip.open(gz_p, "rt", encoding="utf-8") as gf:
+            on_disk = json.load(gf)
+        assert "all_results" in on_disk["results"]
+        assert "divergent" not in on_disk["results"]
+
         meta = api_main._load_user_eval_meta(uid)
         assert meta is not None
         assert meta["evaluated_db_job_ids"] == ["job-42"]

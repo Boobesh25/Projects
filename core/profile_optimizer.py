@@ -251,7 +251,7 @@ def generate_tailored_profile_with_gemini(
 
     job_title = job_data.get("title", "Target Role")
     company = job_data.get("company_name") or job_data.get("company") or "Target Company"
-    job_desc = job_data.get("raw_markdown") or job_data.get("title", "")
+    job_desc = job_data.get("raw_markdown") or job_data.get("raw_description") or job_data.get("title", "")
     target_skills = job_data.get("skills_required") or job_data.get("tech_stack") or []
 
     # Detect framing opportunities first
@@ -720,7 +720,7 @@ def prompt_enhance_document_with_gemini(
     """
     job_title = job_data.get("title", "Target Role")
     company = job_data.get("company_name") or job_data.get("company") or "Target Company"
-    job_desc = job_data.get("raw_markdown") or job_data.get("title", "")
+    job_desc = job_data.get("raw_markdown") or job_data.get("raw_description") or job_data.get("title", "")
     target_skills = job_data.get("skills_required") or job_data.get("tech_stack") or []
 
     effective_api_key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
