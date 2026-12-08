@@ -15,7 +15,7 @@ import uuid
 import asyncio
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
 # Ensure project root and core directories are on sys.path
 _current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -26,8 +26,8 @@ _core_dir = os.path.join(_root_dir, "core")
 if _core_dir not in sys.path:
     sys.path.insert(0, _core_dir)
 
-from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException, Query, Header, status
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException, Query, Header, Request, status
+from fastapi.responses import StreamingResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -78,7 +78,25 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"]
 )
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
+
+
+def _serialize_fast_json(payload: Dict[str, Any], use_gzip: bool) -> Tuple[bytes, bool]:
+    import json
+    import gzip
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+    if use_gzip and len(raw) >= 1024:
+        return gzip.compress(raw, compresslevel=3), True
+    return raw, False
+
+
+async def _fast_json_response(payload: Dict[str, Any], request: Optional[Request] = None) -> Response:
+    """Offloads JSON encoding + gzip compression off the event loop and skips recursive jsonable_encoder."""
+    ae = (request.headers.get("accept-encoding", "") if request else "").lower()
+    use_gzip = "gzip" in ae
+    body_bytes, compressed = await asyncio.to_thread(_serialize_fast_json, payload, use_gzip)
+    headers = {"Content-Encoding": "gzip"} if compressed else {}
+    return Response(content=body_bytes, media_type="application/json", headers=headers)
 
 # -----------------------------------------------------------------------------
 # Request & Response Schemas
@@ -560,6 +578,7 @@ async def get_my_profile(
 # -----------------------------------------------------------------------------
 @app.get("/api/companies")
 async def get_daily_companies(
+    request: Request,
     count: int = Query(5000, ge=10, le=50000),
     refresh: bool = Query(False),
     user_payload: Dict[str, Any] = Depends(get_current_user_payload),
@@ -583,7 +602,7 @@ async def get_daily_companies(
     groups = sorted(list(set(j.company_group for j in jobs)))
     companies = sorted(list(set(j.company_name for j in jobs)))
 
-    return {
+    return await _fast_json_response({
         "total_jobs": len(jobs),
         "available_groups": ["All"] + groups,
         "available_companies": companies,
@@ -605,7 +624,7 @@ async def get_daily_companies(
             }
             for j in jobs
         ]
-    }
+    }, request)
 
 @app.post("/api/companies/add")
 async def add_custom_company(
@@ -1053,6 +1072,7 @@ async def _execute_background_pro_analysis(
 
 @app.get("/api/analyze/cached")
 async def get_cached_analysis_and_freshness(
+    request: Request,
     include_results: bool = Query(True),
     compact: bool = Query(False),
     user_payload: Dict[str, Any] = Depends(get_current_user_payload),
@@ -1093,7 +1113,7 @@ async def get_cached_analysis_and_freshness(
         else:
             new_jobs_cnt = max(0, active_count - int(cached.get("active_jobs_at_eval", active_count)))
 
-        return {
+        return await _fast_json_response({
             "status": "COMPLETED",
             "has_cached_results": True,
             "evaluated_today": eval_today,
@@ -1103,7 +1123,7 @@ async def get_cached_analysis_and_freshness(
             "new_jobs_available": new_jobs_cnt > 0,
             "new_jobs_count": new_jobs_cnt,
             "results": cached.get("results") if include_results else None,
-        }
+        }, request)
 
     # Check PostgreSQL AnalysisJobResult timestamps in case disk cache was not yet saved
     ajr_rows = (
@@ -1223,6 +1243,7 @@ async def start_background_analysis(
 
 @app.get("/api/analyze/status")
 async def get_background_analysis_status(
+    request: Request,
     since_index: int = Query(0, ge=0),
     user_payload: Dict[str, Any] = Depends(get_current_user_payload)
 ):
@@ -1254,7 +1275,7 @@ async def get_background_analysis_status(
     stream_list = cur.get("items_stream") or []
     safe_idx = min(since_index, len(stream_list))
     new_items = stream_list[safe_idx:]
-    return {
+    return await _fast_json_response({
         "task_id": cur.get("task_id"),
         "status": cur.get("status", "IDLE"),
         "stage": cur.get("stage", ""),
@@ -1270,7 +1291,7 @@ async def get_background_analysis_status(
         "next_index": len(stream_list),
         "new_items": new_items,
         "error": cur.get("error"),
-    }
+    }, request)
 
 
 @app.post("/api/analyze")

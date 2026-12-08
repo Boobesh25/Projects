@@ -2087,7 +2087,7 @@ def _load_cached_analysis_state(include_results: bool = True) -> Dict[str, Any]:
             f"{active_api}/api/analyze/cached",
             params=req_params,
             headers=get_auth_headers(),
-            timeout=30,
+            timeout=45 if include_results else 25,
         )
         st.session_state["analysis_cache_checked_at"] = time.time()
         if r.status_code != 200:
