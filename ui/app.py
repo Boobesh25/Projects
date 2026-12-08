@@ -1605,7 +1605,7 @@ def render_deep_analysis_tab(user_email: str, user_name: str):
             all_jobs = matched_in_daily + all_jobs
         else:
             try:
-                r_comp = requests.get(f"{API_BASE}/api/companies?count=5000", headers=get_auth_headers(), timeout=10)
+                r_comp = requests.get(f"{API_BASE}/api/companies?count=5000", headers=get_auth_headers(), timeout=30)
                 if r_comp.status_code == 200:
                     d_jobs = r_comp.json().get("jobs", [])
                     st.session_state.daily_jobs = d_jobs
@@ -1687,7 +1687,7 @@ def render_deep_analysis_tab(user_email: str, user_name: str):
     if not cur_doc or "Targeted Focus (" in cur_doc or "(tel:" in cur_doc or "[+" in cur_doc:
         base_md = ""
         try:
-            r = requests.get(f"{API_BASE}/api/profile/markdown", headers=get_auth_headers(), timeout=5)
+            r = requests.get(f"{API_BASE}/api/profile/markdown", headers=get_auth_headers(), timeout=15)
             if r.status_code == 200:
                 base_md = r.json().get("markdown", "")
         except Exception:
@@ -1730,7 +1730,7 @@ def render_deep_analysis_tab(user_email: str, user_name: str):
             if st.button("Save API Key", use_container_width=True, type="secondary", key=f"save_k_{j_id}"):
                 if entered_key.strip():
                     try:
-                        r = requests.post(f"{API_BASE}/api/user/api-key", json={"api_key": entered_key.strip()}, headers=get_auth_headers(), timeout=5)
+                        r = requests.post(f"{API_BASE}/api/user/api-key", json={"api_key": entered_key.strip()}, headers=get_auth_headers(), timeout=15)
                         if r.status_code == 200:
                             st.session_state.user_gemini_key = entered_key.strip()
                             st.success("Gemini API Key saved.")
@@ -2084,7 +2084,7 @@ def _load_cached_analysis_state(include_results: bool = True) -> Dict[str, Any]:
             f"{active_api}/api/analyze/cached",
             params={"include_results": "true" if include_results else "false"},
             headers=get_auth_headers(),
-            timeout=15,
+            timeout=30,
         )
         st.session_state["analysis_cache_checked_at"] = time.time()
         if r.status_code != 200:
@@ -2112,6 +2112,22 @@ def _load_cached_analysis_state(include_results: bool = True) -> Dict[str, Any]:
         return st.session_state.get("analysis_cache_meta", {})
 
 
+def _init_bg_running_state(meta: Dict[str, Any], navigate_to_results: bool) -> None:
+    """Initializes Streamlit session state for an active background analysis run."""
+    st.session_state["bg_analysis_running"] = True
+    st.session_state["bg_analysis_task_id"] = meta.get("task_id")
+    st.session_state["bg_analysis_since"] = 0
+    st.session_state["bg_analysis_stream_items"] = []
+    st.session_state["bg_analysis_stage"] = meta.get("stage", "Starting Pro ATS audit in background...")
+    st.session_state["bg_analysis_total"] = meta.get("total", 0)
+    st.session_state["bg_analysis_completed"] = meta.get("completed", 0)
+    st.session_state["bg_analysis_pct"] = meta.get("progress_pct", 0)
+    st.session_state["bg_analysis_error"] = None
+    st.session_state.analysis_results = _rebuild_analysis_buckets([], total_override=0)
+    if navigate_to_results:
+        st.session_state.nav_selection = "Results & Recommendations"
+
+
 def _start_background_analysis_job(
     payload: Dict[str, Any],
     navigate_to_results: bool = True,
@@ -2122,9 +2138,38 @@ def _start_background_analysis_job(
     req_payload = dict(payload or {})
     if "force" not in req_payload:
         req_payload["force"] = bool(force)
+    headers = get_auth_headers()
     try:
-        r = requests.post(f"{active_api}/api/analyze/start", json=req_payload, headers=get_auth_headers(), timeout=15)
-        if r.status_code in (200, 202):
+        r = None
+        for attempt in range(2):
+            try:
+                r = requests.post(
+                    f"{active_api}/api/analyze/start",
+                    json=req_payload,
+                    headers=headers,
+                    timeout=35,
+                )
+                break
+            except requests.exceptions.Timeout:
+                # Check whether backend actually accepted and began running the task
+                try:
+                    chk = requests.get(
+                        f"{active_api}/api/analyze/status",
+                        params={"since_index": 0},
+                        headers=headers,
+                        timeout=20,
+                    )
+                    if chk.status_code == 200:
+                        chk_data = chk.json()
+                        if str(chk_data.get("status", "")).upper() == "RUNNING":
+                            _init_bg_running_state(chk_data, navigate_to_results)
+                            return True
+                except Exception:
+                    pass
+                if attempt == 1:
+                    raise
+
+        if r is not None and r.status_code in (200, 202):
             meta = r.json()
             if meta.get("cached") or str(meta.get("status", "")).upper() == "COMPLETED":
                 st.session_state["bg_analysis_running"] = False
@@ -2133,29 +2178,19 @@ def _start_background_analysis_job(
                 if navigate_to_results:
                     st.session_state.nav_selection = "Results & Recommendations"
                 return True
-            st.session_state["bg_analysis_running"] = True
-            st.session_state["bg_analysis_task_id"] = meta.get("task_id")
-            st.session_state["bg_analysis_since"] = 0
-            st.session_state["bg_analysis_stream_items"] = []
-            st.session_state["bg_analysis_stage"] = meta.get("stage", "Starting Pro ATS audit in background...")
-            st.session_state["bg_analysis_total"] = meta.get("total", 0)
-            st.session_state["bg_analysis_completed"] = 0
-            st.session_state["bg_analysis_pct"] = 0
-            st.session_state["bg_analysis_error"] = None
-            st.session_state.analysis_results = _rebuild_analysis_buckets([], total_override=0)
-            if navigate_to_results:
-                st.session_state.nav_selection = "Results & Recommendations"
+            _init_bg_running_state(meta, navigate_to_results)
             return True
-        if r.status_code == 404:
+        if r is not None and r.status_code == 404:
             # Fallback to synchronous endpoint only if older backend lacks /start
-            r_sync = requests.post(f"{active_api}/api/analyze", json=req_payload, headers=get_auth_headers(), timeout=90)
+            r_sync = requests.post(f"{active_api}/api/analyze", json=req_payload, headers=headers, timeout=90)
             if r_sync.status_code == 200:
                 st.session_state.analysis_results = r_sync.json()
                 st.session_state["bg_analysis_running"] = False
                 if navigate_to_results:
                     st.session_state.nav_selection = "Results & Recommendations"
                 return True
-        st.error(f"Analysis start error ({r.status_code}): {r.text}")
+        if r is not None:
+            st.error(f"Analysis start error ({r.status_code}): {r.text}")
         return False
     except Exception as ex:
         st.error(f"Could not start background analysis: {ex}")
@@ -2171,7 +2206,7 @@ def _poll_background_analysis_once() -> bool:
             f"{active_api}/api/analyze/status",
             params={"since_index": since_idx},
             headers=get_auth_headers(),
-            timeout=12,
+            timeout=25,
         )
         if r.status_code != 200:
             return False
@@ -2383,7 +2418,7 @@ def render_main_dashboard():
         st.session_state.target_keyword = "cloud devops"
 
     try:
-        r_prof_chk = requests.get(f"{API_BASE}/api/profile", headers=get_auth_headers(), timeout=4)
+        r_prof_chk = requests.get(f"{API_BASE}/api/profile", headers=get_auth_headers(), timeout=15)
         if r_prof_chk.status_code == 200:
             st.session_state.is_onboarded = True
             p_data = r_prof_chk.json()
@@ -3332,7 +3367,7 @@ def render_main_dashboard():
                 cand_title = "Software Engineer"
                 cand_exp = 3.0
                 try:
-                    r_p = requests.get(f"{API_BASE}/api/profile", headers=get_auth_headers(), timeout=4)
+                    r_p = requests.get(f"{API_BASE}/api/profile", headers=get_auth_headers(), timeout=15)
                     if r_p.status_code == 200:
                         p_data = r_p.json()
                         cand_name = p_data.get("candidate_name", "Candidate")
@@ -3485,7 +3520,7 @@ def render_main_dashboard():
     # -------------------------------------------------------------------------
     elif "Candidate Profile" in selected_menu:
         try:
-            r = requests.get(f"{API_BASE}/api/profile", headers=get_auth_headers(), timeout=5)
+            r = requests.get(f"{API_BASE}/api/profile", headers=get_auth_headers(), timeout=15)
             if r.status_code == 200:
                 p_data = r.json()
                 
@@ -5133,7 +5168,7 @@ def render_job_sync_engine_tab(user_email: str):
         if st.button("Trigger Job Ingestion Now", type="primary", use_container_width=False):
             with st.spinner("Submitting background sync request to engine..."):
                 try:
-                    r_trig = requests.post(f"{API_BASE}/api/jobs/sync", headers=get_auth_headers(), timeout=10)
+                    r_trig = requests.post(f"{API_BASE}/api/jobs/sync", headers=get_auth_headers(), timeout=25)
                     if r_trig.status_code == 202:
                         st.success("Job sync initiated successfully in background!")
                         time.sleep(1)
@@ -6068,7 +6103,7 @@ def main():
                 r_sess = requests.get(
                     f"{active_api}/api/auth/session",
                     headers={"Authorization": f"Bearer {cookie_tok}"},
-                    timeout=10,
+                    timeout=20,
                 )
                 if r_sess.status_code == 200:
                     s_data = r_sess.json()

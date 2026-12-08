@@ -30,6 +30,7 @@ from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException, Que
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete, func
@@ -77,6 +78,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"]
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # -----------------------------------------------------------------------------
 # Request & Response Schemas
@@ -660,6 +662,7 @@ async def add_custom_company(
 
 _BACKGROUND_ANALYSIS_STATE: Dict[str, Dict[str, Any]] = {}
 _BACKGROUND_ANALYSIS_TASKS: Dict[str, asyncio.Task] = {}
+_USER_EVAL_MEM_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def _eval_cache_path(user_id: str) -> str:
@@ -675,48 +678,190 @@ def _eval_cache_path(user_id: str) -> str:
 EVAL_CACHE_SCHEMA_VERSION = "v3_work_exp"
 
 
+def _eval_cache_gz_path(user_id: str) -> str:
+    return _eval_cache_path(user_id) + ".gz"
+
+
+def _eval_meta_path(user_id: str) -> str:
+    base = _eval_cache_path(user_id)
+    return base[:-5] + ".meta.json" if base.endswith(".json") else base + ".meta.json"
+
+
+def _write_bytes_atomic(path: str, raw: bytes):
+    import tempfile
+    parent_dir = os.path.dirname(path)
+    os.makedirs(parent_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_cache_", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+
+
+def _extract_meta_dict(data: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "cache_version": data.get("cache_version"),
+        "evaluated_at": data.get("evaluated_at"),
+        "evaluated_date": data.get("evaluated_date"),
+        "evaluated_db_job_ids": data.get("evaluated_db_job_ids") or [],
+        "active_jobs_at_eval": data.get("active_jobs_at_eval", 0),
+    }
+
+
+def _extract_eval_meta_prefix(path: str) -> Optional[Dict[str, Any]]:
+    """Fast header-only extraction for large legacy JSON cache files without loading results."""
+    import json
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(524288)
+        marker = b'"results"'
+        idx = head.find(marker)
+        if idx <= 0:
+            return None
+        prefix_txt = head[:idx].decode("utf-8", errors="ignore").rstrip(" ,\t\r\n") + "}"
+        meta = json.loads(prefix_txt)
+        if isinstance(meta, dict) and meta.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and meta.get("evaluated_at"):
+            return meta
+    except Exception:
+        pass
+    return None
+
+
 def _save_user_eval_cache(user_id: str, analysis_dict: Dict[str, Any], active_db_count: Optional[int] = None):
     import json
+    import gzip
     now_dt = utc_now_naive()
     all_res = analysis_dict.get("all_results") or []
     eval_db_ids = [str(it["db_job_id"]) for it in all_res if it.get("db_job_id")]
-    payload = {
+    meta_payload = {
         "cache_version": EVAL_CACHE_SCHEMA_VERSION,
         "evaluated_at": now_dt.isoformat(),
         "evaluated_date": now_dt.date().isoformat(),
         "evaluated_db_job_ids": eval_db_ids,
         "active_jobs_at_eval": active_db_count if active_db_count is not None else len(eval_db_ids),
+    }
+    payload = {
+        **meta_payload,
         "results": analysis_dict,
     }
+    _USER_EVAL_MEM_CACHE[user_id] = payload
     try:
-        with open(_eval_cache_path(user_id), "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+        meta_bytes = json.dumps(meta_payload).encode("utf-8")
+        gz_bytes = gzip.compress(json.dumps(payload).encode("utf-8"), compresslevel=3)
+        _write_bytes_atomic(_eval_meta_path(user_id), meta_bytes)
+        _write_bytes_atomic(_eval_cache_gz_path(user_id), gz_bytes)
+        legacy_path = _eval_cache_path(user_id)
+        if os.path.exists(legacy_path):
+            try:
+                os.remove(legacy_path)
+            except Exception:
+                pass
     except Exception:
         pass
 
 
 def _load_user_eval_cache(user_id: str) -> Optional[Dict[str, Any]]:
     import json
-    path = _eval_cache_path(user_id)
-    if not os.path.exists(path):
-        return None
+    import gzip
+    mem = _USER_EVAL_MEM_CACHE.get(user_id)
+    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
+        return mem
+
+    gz_path = _eval_cache_gz_path(user_id)
+    raw_path = _eval_cache_path(user_id)
+    data = None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        if os.path.exists(gz_path):
+            with gzip.open(gz_path, "rt", encoding="utf-8") as f:
+                data = json.load(f)
+        elif os.path.exists(raw_path):
+            with open(raw_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
         if isinstance(data, dict) and data.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and data.get("results"):
+            _USER_EVAL_MEM_CACHE[user_id] = data
+            meta_path = _eval_meta_path(user_id)
+            if not os.path.exists(meta_path):
+                try:
+                    _write_bytes_atomic(meta_path, json.dumps(_extract_meta_dict(data)).encode("utf-8"))
+                except Exception:
+                    pass
             return data
     except Exception:
         pass
     return None
 
 
+def _load_user_eval_meta(user_id: str) -> Optional[Dict[str, Any]]:
+    """Loads lightweight eval metadata (<100KB) without parsing full multi-MB results."""
+    import json
+    mem = _USER_EVAL_MEM_CACHE.get(user_id)
+    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
+        return _extract_meta_dict(mem)
+
+    gz_path = _eval_cache_gz_path(user_id)
+    raw_path = _eval_cache_path(user_id)
+    has_payload_file = os.path.exists(gz_path) or os.path.exists(raw_path)
+    if not has_payload_file:
+        return None
+
+    meta_path = _eval_meta_path(user_id)
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if isinstance(meta, dict) and meta.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and meta.get("evaluated_at"):
+                return meta
+        except Exception:
+            pass
+
+    if os.path.exists(raw_path):
+        prefix_meta = _extract_eval_meta_prefix(raw_path)
+        if prefix_meta:
+            try:
+                _write_bytes_atomic(meta_path, json.dumps(prefix_meta).encode("utf-8"))
+            except Exception:
+                pass
+            return prefix_meta
+
+    full = _load_user_eval_cache(user_id)
+    return _extract_meta_dict(full) if full else None
+
+
+async def _load_user_eval_cache_async(user_id: str) -> Optional[Dict[str, Any]]:
+    mem = _USER_EVAL_MEM_CACHE.get(user_id)
+    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
+        return mem
+    return await asyncio.to_thread(_load_user_eval_cache, user_id)
+
+
+async def _load_user_eval_meta_async(user_id: str) -> Optional[Dict[str, Any]]:
+    mem = _USER_EVAL_MEM_CACHE.get(user_id)
+    if isinstance(mem, dict) and mem.get("cache_version") == EVAL_CACHE_SCHEMA_VERSION and mem.get("results"):
+        return _extract_meta_dict(mem)
+    return await asyncio.to_thread(_load_user_eval_meta, user_id)
+
+
+async def _save_user_eval_cache_async(user_id: str, analysis_dict: Dict[str, Any], active_db_count: Optional[int] = None):
+    await asyncio.to_thread(_save_user_eval_cache, user_id, analysis_dict, active_db_count)
+
+
 def _invalidate_user_eval_cache(user_id: str):
-    path = _eval_cache_path(user_id)
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except Exception:
-        pass
+    _USER_EVAL_MEM_CACHE.pop(user_id, None)
+    for path in (_eval_cache_path(user_id), _eval_cache_gz_path(user_id), _eval_meta_path(user_id)):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
 
 
 def _is_full_all_request(req: RunAnalysisRequest) -> bool:
@@ -755,10 +900,12 @@ async def _load_user_analysis_context(user_id: str, session: AsyncSession) -> Di
         from core.profile_optimizer import get_candidate_base_markdown
     except ImportError:
         from profile_optimizer import get_candidate_base_markdown
-    candidate_md = get_candidate_base_markdown(user_email, profile.profile_yaml)
+    candidate_md = await asyncio.to_thread(get_candidate_base_markdown, user_email, profile.profile_yaml)
 
     from analyzer.matcher import JobMatcher
-    cand_domain = JobMatcher.detect_role_domain(profile.professional_title, " ".join(profile.verified_skills or []))
+    cand_domain = await asyncio.to_thread(
+        JobMatcher.detect_role_domain, profile.professional_title, " ".join(profile.verified_skills or [])
+    )
     return {
         "profile_yaml": profile.profile_yaml,
         "candidate_markdown": candidate_md,
@@ -833,7 +980,7 @@ async def _execute_background_pro_analysis(
             cur["no_openings_count"] = final_dict.get("no_openings_count", 0)
 
         if _is_full_all_request(req):
-            _save_user_eval_cache(user_id, final_dict)
+            await _save_user_eval_cache_async(user_id, final_dict)
     except asyncio.CancelledError:
         cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
         if cur and cur.get("task_id") == task_id:
@@ -876,8 +1023,8 @@ async def get_cached_analysis_and_freshness(
     active_ids = set(str(r) for r in active_rows)
     active_count = len(active_ids)
 
-    cached = _load_user_eval_cache(user_id)
-    if cached and cached.get("results"):
+    cached = await (_load_user_eval_cache_async(user_id) if include_results else _load_user_eval_meta_async(user_id))
+    if cached and (cached.get("results") or not include_results):
         eval_iso = cached.get("evaluated_at")
         eval_today = _is_evaluated_today(eval_iso)
         eval_ids = set(str(x) for x in (cached.get("evaluated_db_job_ids") or []))
@@ -895,7 +1042,7 @@ async def get_cached_analysis_and_freshness(
             "evaluated_jobs_count": len(eval_ids) if eval_ids else int(cached.get("active_jobs_at_eval", 0)),
             "new_jobs_available": new_jobs_cnt > 0,
             "new_jobs_count": new_jobs_cnt,
-            "results": cached["results"] if include_results else None,
+            "results": cached.get("results") if include_results else None,
         }
 
     # Check PostgreSQL AnalysisJobResult timestamps in case disk cache was not yet saved
@@ -950,34 +1097,36 @@ async def start_background_analysis(
     ctx = await _load_user_analysis_context(user_id, session)
 
     if not req.force and _is_full_all_request(req):
-        cached = _load_user_eval_cache(user_id)
-        if cached and cached.get("results") and _is_evaluated_today(cached.get("evaluated_at")):
-            res_dict = cached["results"]
-            _BACKGROUND_ANALYSIS_STATE[user_id] = {
-                "task_id": "CACHED-TODAY",
-                "status": "COMPLETED",
-                "stage": "Loaded today's evaluation cache.",
-                "current_company": "",
-                "total": res_dict.get("total_analyzed", 0),
-                "completed": len(res_dict.get("all_results", [])),
-                "progress_pct": 100,
-                "exact_matches_count": res_dict.get("exact_matches_count", 0),
-                "action_needed_count": res_dict.get("action_needed_count", 0),
-                "cross_domain_count": res_dict.get("cross_domain_count", 0),
-                "divergent_count": res_dict.get("divergent_count", 0),
-                "no_openings_count": res_dict.get("no_openings_count", 0),
-                "items_stream": list(res_dict.get("all_results", [])),
-                "error": None,
-            }
-            return {
-                "task_id": "CACHED-TODAY",
-                "status": "COMPLETED",
-                "cached": True,
-                "stage": "Already evaluated today — serving cached results.",
-                "total": res_dict.get("total_analyzed", 0),
-                "completed": len(res_dict.get("all_results", [])),
-                "progress_pct": 100,
-            }
+        cached_meta = await _load_user_eval_meta_async(user_id)
+        if cached_meta and _is_evaluated_today(cached_meta.get("evaluated_at")):
+            cached = await _load_user_eval_cache_async(user_id)
+            if cached and cached.get("results"):
+                res_dict = cached["results"]
+                _BACKGROUND_ANALYSIS_STATE[user_id] = {
+                    "task_id": "CACHED-TODAY",
+                    "status": "COMPLETED",
+                    "stage": "Loaded today's evaluation cache.",
+                    "current_company": "",
+                    "total": res_dict.get("total_analyzed", 0),
+                    "completed": len(res_dict.get("all_results", [])),
+                    "progress_pct": 100,
+                    "exact_matches_count": res_dict.get("exact_matches_count", 0),
+                    "action_needed_count": res_dict.get("action_needed_count", 0),
+                    "cross_domain_count": res_dict.get("cross_domain_count", 0),
+                    "divergent_count": res_dict.get("divergent_count", 0),
+                    "no_openings_count": res_dict.get("no_openings_count", 0),
+                    "items_stream": list(res_dict.get("all_results", [])),
+                    "error": None,
+                }
+                return {
+                    "task_id": "CACHED-TODAY",
+                    "status": "COMPLETED",
+                    "cached": True,
+                    "stage": "Already evaluated today — serving cached results.",
+                    "total": res_dict.get("total_analyzed", 0),
+                    "completed": len(res_dict.get("all_results", [])),
+                    "progress_pct": 100,
+                }
 
     prior_task = _BACKGROUND_ANALYSIS_TASKS.get(user_id)
     if prior_task and not prior_task.done():
@@ -1090,7 +1239,7 @@ async def analyze_jobs(
     )
 
     if _is_full_all_request(req):
-        _save_user_eval_cache(user_id, analysis_dict)
+        await _save_user_eval_cache_async(user_id, analysis_dict)
 
     return analysis_dict
 

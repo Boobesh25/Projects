@@ -1044,127 +1044,85 @@ class CompanyService:
         return new_jobs
 
     @classmethod
-    async def run_analysis(
+    def _snapshot_job_for_analysis(cls, job: Any) -> Dict[str, Any]:
+        """Copies SQLAlchemy ORM job fields into a plain dict safe for worker threads."""
+        return {
+            "id": getattr(job, "id", None),
+            "company_name": getattr(job, "company_name", "") or "",
+            "company_group": getattr(job, "company_group", "") or "",
+            "url": getattr(job, "url", "") or "",
+            "source_channel": getattr(job, "source_channel", None),
+            "job_id": getattr(job, "job_id", "") or "",
+            "title": getattr(job, "title", "") or "",
+            "location": getattr(job, "location", "") or "",
+            "work_mode": getattr(job, "work_mode", "Unspecified") or "Unspecified",
+            "must_have_skills": list(getattr(job, "must_have_skills", []) or []),
+            "nice_to_have_skills": list(getattr(job, "nice_to_have_skills", []) or []),
+            "skills_required": getattr(job, "skills_required", None),
+            "min_exp": getattr(job, "min_exp", None),
+            "max_exp": getattr(job, "max_exp", None),
+            "raw_description": getattr(job, "raw_description", "") or "",
+        }
+
+    @classmethod
+    def _evaluate_job_snapshots_batch(
         cls,
-        session: AsyncSession,
-        user_id: str,
+        snapshots: List[Dict[str, Any]],
+        cand_title: str,
+        prof_dict: Dict[str, Any],
+        resolved_md: str,
         profile_yaml_str: str,
-        selected_companies: Optional[List[str]] = None,
-        selected_group: Optional[str] = "All",
-        selected_channel: Optional[str] = "All",
-        candidate_domain: Optional[str] = None,
-        api_key: Optional[str] = None,
-        llm_endpoint: Optional[str] = None,
-        candidate_markdown: Optional[str] = None,
-        user_email: Optional[str] = None,
-        progress_callback: Optional[Callable[[Dict[str, Any]], Any]] = None
-    ) -> Dict[str, Any]:
-        """
-        Evaluates selected jobs against the candidate's document and YAML profile using
-        the exact 6-dimension ProATSAuditEngine (Knockout Gates, Must-Have/Preferred Stack,
-        Semantic Fit, STAR Impact, Parseability, and Line-Level Findings), emitting live
-        incremental batch updates via progress_callback.
-        """
-        import yaml
+        cand_ctx: Dict[str, Any],
+        candidate_domain: Optional[str],
+    ) -> List[Tuple[Dict[str, Any], str]]:
+        """Evaluates a batch of plain job snapshots synchronously inside a worker thread."""
+        import urllib.parse
         try:
             from core.ats_audit_service import ProATSAuditEngine
-            from core.profile_optimizer import get_candidate_base_markdown
             from core.jd_formatter import JobDescriptionFormatter
         except ImportError:
             from ats_audit_service import ProATSAuditEngine
-            from profile_optimizer import get_candidate_base_markdown
             from jd_formatter import JobDescriptionFormatter
 
-        prof_dict = yaml.safe_load(profile_yaml_str) or {}
-        cand_meta = prof_dict.get("candidate", {})
-        cand_title = cand_meta.get("professional_title", "Software Engineer")
+        batch_out: List[Tuple[Dict[str, Any], str]] = []
+        for snap in snapshots:
+            c_name = snap["company_name"]
+            c_group = snap["company_group"]
+            raw_url = snap["url"]
+            official_career_link = raw_url if (raw_url and "google.com" not in raw_url) else cls.get_official_career_url(c_name)
+            channel = snap["source_channel"] or cls.get_channel_from_url(official_career_link)
+            raw_jid = snap["job_id"]
+            raw_title = snap["title"]
+            raw_loc = snap["location"]
+            raw_work_mode = snap["work_mode"]
 
-        matcher = JobMatcher(prof_dict)
-        if not candidate_domain:
-            primary_skills = " ".join(prof_dict.get("skills", {}).get("primary", []))
-            candidate_domain = matcher.detect_role_domain(cand_title, primary_skills)
-
-        resolved_md = (candidate_markdown or "").strip()
-        if not resolved_md:
-            resolved_md = get_candidate_base_markdown(user_email or "", profile_yaml_str)
-
-        cand_ctx = ProATSAuditEngine.prepare_candidate_context(resolved_md, profile_yaml_str)
-
-        jobs = await cls.sync_daily_jobs(session, candidate_domain=candidate_domain)
-
-        # Filter by group
-        if selected_group and selected_group != "All":
-            jobs = [j for j in jobs if j.company_group == selected_group]
-
-        # Filter by channel (Career Page, LinkedIn, Naukri)
-        if selected_channel and selected_channel != "All":
-            jobs = [
-                j for j in jobs
-                if (getattr(j, "source_channel", None) or cls.get_channel_from_url(j.url)) == selected_channel
-            ]
-
-        # Filter by specific companies
-        if selected_companies and len(selected_companies) > 0:
-            jobs = [j for j in jobs if j.company_name in selected_companies]
-
-        exact_matches: List[Dict[str, Any]] = []
-        action_needed: List[Dict[str, Any]] = []
-        cross_domain: List[Dict[str, Any]] = []
-        divergent: List[Dict[str, Any]] = []
-        no_openings: List[Dict[str, Any]] = []
-        all_results: List[Dict[str, Any]] = []
-
-        total_jobs = len(jobs)
-        if progress_callback:
-            res_cb = progress_callback({
-                "stage": f"Initialized Pro ATS Audit across {total_jobs} position(s)...",
-                "total": total_jobs,
-                "completed": 0,
-                "new_items": [],
-                "exact_matches_count": 0,
-                "action_needed_count": 0,
-                "cross_domain_count": 0,
-                "divergent_count": 0,
-                "no_openings_count": 0,
-            })
-            if asyncio.iscoroutine(res_cb):
-                await res_cb
-
-        batch_items: List[Dict[str, Any]] = []
-        batch_size = 5 if total_jobs <= 40 else 20
-
-        for idx, job in enumerate(jobs):
-            import urllib.parse
-            official_career_link = job.url if (job.url and "google.com" not in job.url) else cls.get_official_career_url(job.company_name)
-            channel = getattr(job, "source_channel", None) or cls.get_channel_from_url(official_career_link)
-
-            if job.job_id == "NO-ROLE-FOUND" or "no relevant" in job.title.lower():
+            if raw_jid == "NO-ROLE-FOUND" or "no relevant" in raw_title.lower():
                 job_title = f"{cand_title}"
-                career_link = cls.get_official_career_url(job.company_name)
-                google_hub = f"https://www.google.com/search?q={urllib.parse.quote(job.company_name + ' ' + cand_title + ' openings')}&ibp=htl;jobs"
-                li_link = cls.get_official_linkedin_url(job.company_name, cand_title)
-                nk_link = cls.get_official_naukri_url(job.company_name, cand_title)
+                career_link = cls.get_official_career_url(c_name)
+                google_hub = f"https://www.google.com/search?q={urllib.parse.quote(c_name + ' ' + cand_title + ' openings')}&ibp=htl;jobs"
+                li_link = cls.get_official_linkedin_url(c_name, cand_title)
+                nk_link = cls.get_official_naukri_url(c_name, cand_title)
 
                 built_skills = list(prof_dict.get("verified_skills", []))[:8] or ["python", "cloud", "docker", "apis"]
-                resolved_jid = f"OPP-{abs(hash(job.company_name)) % 90000 + 10000}"
-                resolved_loc = job.location if job.location != "Global / Various" else "India / Global Remote"
+                resolved_jid = f"OPP-{abs(hash(c_name)) % 90000 + 10000}"
+                resolved_loc = raw_loc if raw_loc != "Global / Various" else "India / Global Remote"
                 min_exp_v = float(prof_dict.get("candidate", {}).get("experience_years", 3.0))
                 max_exp_v = min_exp_v + 3.0
                 m_skills = built_skills[:5]
                 n_skills = built_skills[5:]
                 all_skills_list = built_skills
-                raw_source_desc = f"Target active opportunity for {job_title} at {job.company_name}. Multi-channel discovery verified across Career Portal, Google for Jobs, LinkedIn, and Naukri."
+                raw_source_desc = f"Target active opportunity for {job_title} at {c_name}. Multi-channel discovery verified across Career Portal, Google for Jobs, LinkedIn, and Naukri."
                 apply_url_v = career_link
             else:
-                job_title = job.title
+                job_title = raw_title
                 career_link = official_career_link
-                google_hub = f"https://www.google.com/search?q={urllib.parse.quote(job.company_name + ' ' + (job.title or cand_title) + ' openings')}&ibp=htl;jobs"
-                li_link = cls.get_official_linkedin_url(job.company_name, job.title or cand_title)
-                nk_link = cls.get_official_naukri_url(job.company_name, job.title or cand_title)
+                google_hub = f"https://www.google.com/search?q={urllib.parse.quote(c_name + ' ' + (raw_title or cand_title) + ' openings')}&ibp=htl;jobs"
+                li_link = cls.get_official_linkedin_url(c_name, raw_title or cand_title)
+                nk_link = cls.get_official_naukri_url(c_name, raw_title or cand_title)
 
-                m_skills = list(getattr(job, "must_have_skills", []) or [])
-                n_skills = list(getattr(job, "nice_to_have_skills", []) or [])
-                raw_req = job.skills_required or []
+                m_skills = list(snap["must_have_skills"])
+                n_skills = list(snap["nice_to_have_skills"])
+                raw_req = snap["skills_required"] if snap["skills_required"] is not None else []
                 if isinstance(raw_req, dict):
                     m_skills = m_skills or raw_req.get("must_have", [])
                     n_skills = n_skills or raw_req.get("nice_to_have", [])
@@ -1177,19 +1135,19 @@ class CompanyService:
                 else:
                     all_skills_list = list(m_skills) + list(n_skills)
 
-                resolved_jid = job.job_id or "N/A"
-                resolved_loc = job.location
-                min_exp_v = job.min_exp
-                max_exp_v = job.max_exp
-                raw_source_desc = getattr(job, "raw_description", "") or ""
+                resolved_jid = raw_jid or "N/A"
+                resolved_loc = raw_loc
+                min_exp_v = snap["min_exp"]
+                max_exp_v = snap["max_exp"]
+                raw_source_desc = snap["raw_description"]
                 apply_url_v = official_career_link
 
             exp_str = f"{int(min_exp_v or 2)} - {int(max_exp_v or 5)} Years"
             full_jd = JobDescriptionFormatter.get_full_job_description({
-                "company_name": job.company_name,
+                "company_name": c_name,
                 "title": job_title,
                 "location": resolved_loc,
-                "work_mode": job.work_mode,
+                "work_mode": raw_work_mode,
                 "experience_text": exp_str,
                 "source_channel": channel,
                 "job_id": resolved_jid,
@@ -1200,9 +1158,9 @@ class CompanyService:
             parsed_jd_override = {
                 "job_id": resolved_jid,
                 "title": job_title,
-                "company_name": job.company_name,
+                "company_name": c_name,
                 "location": resolved_loc,
-                "work_mode": job.work_mode if job.work_mode != "Unspecified" else "Hybrid / Remote",
+                "work_mode": raw_work_mode if raw_work_mode != "Unspecified" else "Hybrid / Remote",
                 "experience_asked": exp_str,
                 "min_exp": min_exp_v,
                 "max_exp": max_exp_v,
@@ -1218,7 +1176,7 @@ class CompanyService:
                 candidate_markdown=resolved_md,
                 jd_text=full_jd,
                 role_title=job_title,
-                company_name=job.company_name,
+                company_name=c_name,
                 candidate_profile_yaml=profile_yaml_str,
                 precomputed_context=cand_ctx,
                 parsed_jd_override=parsed_jd_override,
@@ -1246,18 +1204,22 @@ class CompanyService:
             if is_cross:
                 match_cat = "Cross-Domain Opportunity"
                 suggestion = f"Adjacent Role ({job_dom})"
+                bucket_key = "cross_domain"
             elif pro_score >= 75.0:
                 match_cat = "Exact Match"
                 suggestion = "Apply Directly"
+                bucket_key = "exact_matches"
             elif pro_score >= 60.0:
                 match_cat = "Action Needed"
                 suggestion = "Action Needed"
+                bucket_key = "action_needed"
             else:
                 match_cat = "Role Matches, JD Too Wide"
                 suggestion = "Skill has to be improved"
+                bucket_key = "divergent"
 
             m_missing = pro_rep.get("missing_must_haves", [])
-            n_missing = pro_rep.get("missing_nice_to_haves", [])
+            n_missing = pro_rep.get("missing_nice_to_have_skills", pro_rep.get("missing_nice_to_haves", []))
             all_missing = list(dict.fromkeys(list(m_missing) + list(n_missing)))
             dims = pro_rep.get("dimension_scores", {})
             framing_opps = pro_rep.get("framing_opportunities", [])
@@ -1268,15 +1230,15 @@ class CompanyService:
 
             if framing_opps:
                 top_f = framing_opps[0]
-                tip = f"Reframe '{top_f['candidate_skill']}' as '{top_f['jd_skill']}' for {job.company_name}; highlight {matched_list[0] if matched_list else 'core'} impact."
+                tip = f"Reframe '{top_f['candidate_skill']}' as '{top_f['jd_skill']}' for {c_name}; highlight {matched_list[0] if matched_list else 'core'} impact."
             elif m_missing:
-                tip = f"Add verified {', '.join(m_missing[:2])} context to skills & bullets targeting {job.company_name}'s {job_dom} stack."
+                tip = f"Add verified {', '.join(m_missing[:2])} context to skills & bullets targeting {c_name}'s {job_dom} stack."
             elif n_missing:
-                tip = f"Stand out at {job.company_name}: weave in preferred {', '.join(n_missing[:2])} + tighten STAR metrics."
+                tip = f"Stand out at {c_name}: weave in preferred {', '.join(n_missing[:2])} + tighten STAR metrics."
             elif imp_findings:
                 tip = f"Tailor summary to '{job_title[:36]}' & {imp_findings[0].get('title', 'quantify key outcomes')}."
             else:
-                tip = f"{pro_score}% ATS match at {job.company_name} — emphasize {(', '.join(matched_list[:3]) or job_dom)} results before submitting."
+                tip = f"{pro_score}% ATS match at {c_name} — emphasize {(', '.join(matched_list[:3]) or job_dom)} results before submitting."
 
             action_plan: List[str] = []
             for g in ko_checks:
@@ -1300,7 +1262,7 @@ class CompanyService:
                 if len(action_plan) >= 5:
                     break
             if not action_plan:
-                action_plan.append(f"All knockout gates passed ({pro_score}% Pro ATS). Tailor headline metrics specifically for {job.company_name}.")
+                action_plan.append(f"All knockout gates passed ({pro_score}% Pro ATS). Tailor headline metrics specifically for {c_name}.")
 
             compact_findings = [
                 {
@@ -1318,18 +1280,18 @@ class CompanyService:
             ]
 
             record_item = {
-                "db_job_id": job.id,
+                "db_job_id": snap["id"],
                 "job_apply_url": apply_url_v,
                 "career_portal_url": career_link,
                 "google_jobs_url": google_hub,
                 "linkedin_jobs_url": li_link,
                 "naukri_jobs_url": nk_link,
-                "company_name": job.company_name,
-                "company_group": job.company_group,
+                "company_name": c_name,
+                "company_group": c_group,
                 "source_channel": channel or "Career Page",
                 "job_id": resolved_jid,
                 "title": job_title,
-                "work_mode": job.work_mode if job.work_mode != "Unspecified" else "Hybrid / Remote",
+                "work_mode": raw_work_mode if raw_work_mode != "Unspecified" else "Hybrid / Remote",
                 "location": resolved_loc,
                 "experience_asked": exp_str,
                 "experience_fit": bool(pro_rep.get("experience_fit", knockout_passed)),
@@ -1383,25 +1345,261 @@ class CompanyService:
                     "ai_pro_review_markdown": pro_review_md,
                 },
             }
+            batch_out.append((record_item, bucket_key))
+        return batch_out
 
-            all_results.append(record_item)
-            batch_items.append(record_item)
+    @classmethod
+    def _synthesize_on_demand_companies(
+        cls,
+        missing_companies: List[str],
+        prof_dict: Dict[str, Any],
+        cand_title: str,
+        cand_ctx: Dict[str, Any],
+        resolved_md: str,
+        profile_yaml_str: str,
+        candidate_domain: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Synthesizes Pro ATS evaluations for requested target companies absent from synced DB."""
+        try:
+            from core.ats_audit_service import ProATSAuditEngine
+            from core.jd_formatter import JobDescriptionFormatter
+        except ImportError:
+            from ats_audit_service import ProATSAuditEngine
+            from jd_formatter import JobDescriptionFormatter
 
-            if is_cross:
-                cross_domain.append(record_item)
-            elif match_cat == "Exact Match":
-                exact_matches.append(record_item)
-            elif match_cat == "Action Needed":
-                action_needed.append(record_item)
-            else:
-                divergent.append(record_item)
+        od_added: List[Dict[str, Any]] = []
+        for req_comp in missing_companies:
+            c_clean = req_comp.strip()
+            c_url = cls.get_official_career_url(c_clean)
+            c_li = cls.get_official_linkedin_url(c_clean, cand_title)
+            c_nk = cls.get_official_naukri_url(c_clean, cand_title)
+            skills_sample = list(prof_dict.get("verified_skills", []))[:6]
+            syn_jd = JobDescriptionFormatter.get_full_job_description({
+                "company_name": c_clean,
+                "title": cand_title,
+                "location": "Global / India / Remote",
+                "work_mode": "Hybrid / Onsite",
+                "experience_text": f"{prof_dict.get('candidate', {}).get('experience_years', 3)}+ Years",
+                "source_channel": "Direct & Platforms",
+                "job_id": f"REQ-{abs(hash(c_clean)) % 9000 + 1000}",
+                "skills_required": skills_sample,
+                "raw_description": f"Direct multi-channel evaluation for {c_clean} targeting {cand_title}."
+            })
+            syn_override = {
+                "job_id": f"REQ-{abs(hash(c_clean)) % 9000 + 1000}",
+                "title": f"{cand_title} (Target Requisition)",
+                "company_name": c_clean,
+                "location": "Global / India / Remote",
+                "work_mode": "Hybrid / Onsite",
+                "experience_asked": f"{cand_ctx['matcher'].candidate_exp_years:.1f}+ Years",
+                "min_exp": None,
+                "max_exp": None,
+                "must_have_skills": skills_sample[:4],
+                "nice_to_have_skills": skills_sample[4:],
+                "skills_required": skills_sample,
+                "raw_description": syn_jd,
+                "source_channel": "Direct & Platforms",
+                "url": c_url,
+            }
+            syn_rep = ProATSAuditEngine.evaluate_pro_ats(
+                candidate_markdown=resolved_md,
+                jd_text=syn_jd,
+                role_title=syn_override["title"],
+                company_name=c_clean,
+                candidate_profile_yaml=profile_yaml_str,
+                precomputed_context=cand_ctx,
+                parsed_jd_override=syn_override,
+            )
+            syn_review = ProATSAuditEngine._build_deterministic_pro_review(syn_rep)
+            syn_rep["ai_pro_review_markdown"] = syn_review
+            syn_score = float(syn_rep["overall_score"])
+            od_added.append({
+                "db_job_id": None,
+                "job_apply_url": c_url,
+                "career_portal_url": c_url,
+                "linkedin_jobs_url": c_li,
+                "naukri_jobs_url": c_nk,
+                "company_name": c_clean,
+                "company_group": "Target Enterprise",
+                "source_channel": "Direct & Platforms",
+                "job_id": syn_override["job_id"],
+                "title": syn_override["title"],
+                "work_mode": "Hybrid / Onsite",
+                "location": "Global / India / Remote",
+                "experience_asked": syn_override["experience_asked"],
+                "experience_fit": True,
+                "match_score": syn_score,
+                "match_category": "Exact Match" if syn_score >= 75.0 else "Action Needed",
+                "is_cross_domain": False,
+                "job_domain": candidate_domain or "Technology",
+                "matched_skills": syn_rep.get("matched_keywords", skills_sample),
+                "lag_skills": syn_rep.get("missing_must_haves", []),
+                "framing_opportunities": syn_rep.get("framing_opportunities", []),
+                "skills_required": skills_sample,
+                "raw_markdown": syn_jd,
+                "raw_description": syn_jd,
+                "suggestion": "Apply Directly",
+                "tailoring_tip": f"Active target requisition for {c_clean}. Review open roles across Career Portal, LinkedIn, and Naukri.",
+                "ats_score": syn_score,
+                "ats_verdict": "SHORTLISTED" if syn_score >= 75.0 else "REVIEWABLE",
+                "knockout_passed": True,
+                "knockout_reasons": [f"{g['gate']} [{g['status']}]: {g['detail']}" for g in syn_rep.get("knockout_checks", [])],
+                "must_have_matched": skills_sample,
+                "must_have_missing": syn_rep.get("missing_must_haves", []),
+                "nice_to_have_matched": [],
+                "nice_to_have_missing": syn_rep.get("missing_nice_to_haves", []),
+                "must_have_score": syn_rep["dimension_scores"].get("Must-Have Keywords (40%)", syn_score),
+                "preferred_score": syn_rep["dimension_scores"].get("Preferred Stack (20%)", syn_score),
+                "context_score": syn_rep["dimension_scores"].get("Semantic Role Fit (15%)", syn_score),
+                "recency_score": syn_rep["dimension_scores"].get("ATS Parseability (10%)", 90.0),
+                "quantification_score": syn_rep["dimension_scores"].get("STAR Impact & Metrics (15%)", 85.0),
+                "seniority_score": 85.0,
+                "ats_action_plan": [
+                    f"Pro ATS Score: {syn_score}% ({syn_rep.get('verdict')}) for {c_clean}.",
+                    "Tailor application to target official career portal, LinkedIn, and Naukri direct links."
+                ],
+                "ats_breakdown": {
+                    "ats_score": syn_score,
+                    "ats_verdict": "SHORTLISTED" if syn_score >= 75.0 else "REVIEWABLE",
+                    "knockout_passed": True,
+                    "dimension_scores": syn_rep["dimension_scores"],
+                    "section_scores": syn_rep.get("section_scores", {}),
+                },
+                "pro_ats_report": {
+                    **syn_rep,
+                    "findings": (syn_rep.get("findings") or [])[:15],
+                    "ai_pro_review_markdown": syn_review,
+                    "audit_engine": "Pro ATS Engine",
+                },
+            })
+        return od_added
 
-            if progress_callback and (len(batch_items) >= batch_size or idx == total_jobs - 1):
+    @classmethod
+    async def run_analysis(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        profile_yaml_str: str,
+        selected_companies: Optional[List[str]] = None,
+        selected_group: Optional[str] = "All",
+        selected_channel: Optional[str] = "All",
+        candidate_domain: Optional[str] = None,
+        api_key: Optional[str] = None,
+        llm_endpoint: Optional[str] = None,
+        candidate_markdown: Optional[str] = None,
+        user_email: Optional[str] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Evaluates selected jobs against the candidate's document and YAML profile using
+        the exact 6-dimension ProATSAuditEngine (Knockout Gates, Must-Have/Preferred Stack,
+        Semantic Fit, STAR Impact, Parseability, and Line-Level Findings), emitting live
+        incremental batch updates via progress_callback.
+        """
+        import yaml
+        try:
+            from core.ats_audit_service import ProATSAuditEngine
+            from core.profile_optimizer import get_candidate_base_markdown
+            from core.jd_formatter import JobDescriptionFormatter
+        except ImportError:
+            from ats_audit_service import ProATSAuditEngine
+            from profile_optimizer import get_candidate_base_markdown
+            from jd_formatter import JobDescriptionFormatter
+
+        prof_dict = yaml.safe_load(profile_yaml_str) or {}
+        cand_meta = prof_dict.get("candidate", {})
+        cand_title = cand_meta.get("professional_title", "Software Engineer")
+
+        matcher = JobMatcher(prof_dict)
+        if not candidate_domain:
+            primary_skills = " ".join(prof_dict.get("skills", {}).get("primary", []))
+            candidate_domain = matcher.detect_role_domain(cand_title, primary_skills)
+
+        resolved_md = (candidate_markdown or "").strip()
+        if not resolved_md:
+            resolved_md = await asyncio.to_thread(
+                get_candidate_base_markdown, user_email or "", profile_yaml_str
+            )
+
+        cand_ctx = await asyncio.to_thread(
+            ProATSAuditEngine.prepare_candidate_context, resolved_md, profile_yaml_str
+        )
+
+        jobs = await cls.sync_daily_jobs(session, candidate_domain=candidate_domain)
+
+        # Filter by group
+        if selected_group and selected_group != "All":
+            jobs = [j for j in jobs if j.company_group == selected_group]
+
+        # Filter by channel (Career Page, LinkedIn, Naukri)
+        if selected_channel and selected_channel != "All":
+            jobs = [
+                j for j in jobs
+                if (getattr(j, "source_channel", None) or cls.get_channel_from_url(j.url)) == selected_channel
+            ]
+
+        # Filter by specific companies
+        if selected_companies and len(selected_companies) > 0:
+            jobs = [j for j in jobs if j.company_name in selected_companies]
+
+        exact_matches: List[Dict[str, Any]] = []
+        action_needed: List[Dict[str, Any]] = []
+        cross_domain: List[Dict[str, Any]] = []
+        divergent: List[Dict[str, Any]] = []
+        no_openings: List[Dict[str, Any]] = []
+        all_results: List[Dict[str, Any]] = []
+
+        total_jobs = len(jobs)
+        if progress_callback:
+            res_cb = progress_callback({
+                "stage": f"Initialized Pro ATS Audit across {total_jobs} position(s)...",
+                "total": total_jobs,
+                "completed": 0,
+                "new_items": [],
+                "exact_matches_count": 0,
+                "action_needed_count": 0,
+                "cross_domain_count": 0,
+                "divergent_count": 0,
+                "no_openings_count": 0,
+            })
+            if asyncio.iscoroutine(res_cb):
+                await res_cb
+
+        batch_size = 5 if total_jobs <= 40 else 20
+        buckets = {
+            "exact_matches": exact_matches,
+            "action_needed": action_needed,
+            "cross_domain": cross_domain,
+            "divergent": divergent,
+        }
+
+        for batch_start in range(0, total_jobs, batch_size):
+            batch_end = min(batch_start + batch_size, total_jobs)
+            snapshots = [cls._snapshot_job_for_analysis(j) for j in jobs[batch_start:batch_end]]
+            evaluated_batch = await asyncio.to_thread(
+                cls._evaluate_job_snapshots_batch,
+                snapshots,
+                cand_title,
+                prof_dict,
+                resolved_md,
+                profile_yaml_str,
+                cand_ctx,
+                candidate_domain,
+            )
+
+            batch_items: List[Dict[str, Any]] = []
+            for record_item, bucket_key in evaluated_batch:
+                all_results.append(record_item)
+                batch_items.append(record_item)
+                buckets[bucket_key].append(record_item)
+
+            if progress_callback and batch_items:
+                last_item = batch_items[-1]
                 res_cb = progress_callback({
-                    "stage": f"Evaluated {idx + 1}/{total_jobs}: {job.company_name} — {job_title}",
-                    "current_company": job.company_name,
+                    "stage": f"Evaluated {batch_end}/{total_jobs}: {last_item['company_name']} — {last_item['title']}",
+                    "current_company": last_item["company_name"],
                     "total": total_jobs,
-                    "completed": idx + 1,
+                    "completed": batch_end,
                     "new_items": list(batch_items),
                     "exact_matches_count": len(exact_matches),
                     "action_needed_count": len(action_needed),
@@ -1411,123 +1609,30 @@ class CompanyService:
                 })
                 if asyncio.iscoroutine(res_cb):
                     await res_cb
-                batch_items.clear()
-
-            if (idx + 1) % 15 == 0:
-                await asyncio.sleep(0)
 
         # On-Demand Synthesis for ANY custom/external company requested
         if selected_companies:
             evaluated_comps = set(r["company_name"].strip().lower() for r in (all_results + no_openings))
+            missing_companies = [
+                req_comp.strip()
+                for req_comp in selected_companies
+                if req_comp and req_comp.strip().lower() not in evaluated_comps
+            ]
             od_added: List[Dict[str, Any]] = []
-            for req_comp in selected_companies:
-                if req_comp and req_comp.strip().lower() not in evaluated_comps:
-                    c_clean = req_comp.strip()
-                    c_url = cls.get_official_career_url(c_clean)
-                    c_li = cls.get_official_linkedin_url(c_clean, cand_title)
-                    c_nk = cls.get_official_naukri_url(c_clean, cand_title)
-                    skills_sample = list(prof_dict.get("verified_skills", []))[:6]
-                    syn_jd = JobDescriptionFormatter.get_full_job_description({
-                        "company_name": c_clean,
-                        "title": cand_title,
-                        "location": "Global / India / Remote",
-                        "work_mode": "Hybrid / Onsite",
-                        "experience_text": f"{prof_dict.get('candidate', {}).get('experience_years', 3)}+ Years",
-                        "source_channel": "Direct & Platforms",
-                        "job_id": f"REQ-{abs(hash(c_clean)) % 9000 + 1000}",
-                        "skills_required": skills_sample,
-                        "raw_description": f"Direct multi-channel evaluation for {c_clean} targeting {cand_title}."
-                    })
-                    syn_override = {
-                        "job_id": f"REQ-{abs(hash(c_clean)) % 9000 + 1000}",
-                        "title": f"{cand_title} (Target Requisition)",
-                        "company_name": c_clean,
-                        "location": "Global / India / Remote",
-                        "work_mode": "Hybrid / Onsite",
-                        "experience_asked": f"{cand_ctx['matcher'].candidate_exp_years:.1f}+ Years",
-                        "min_exp": None,
-                        "max_exp": None,
-                        "must_have_skills": skills_sample[:4],
-                        "nice_to_have_skills": skills_sample[4:],
-                        "skills_required": skills_sample,
-                        "raw_description": syn_jd,
-                        "source_channel": "Direct & Platforms",
-                        "url": c_url,
-                    }
-                    syn_rep = ProATSAuditEngine.evaluate_pro_ats(
-                        candidate_markdown=resolved_md,
-                        jd_text=syn_jd,
-                        role_title=syn_override["title"],
-                        company_name=c_clean,
-                        candidate_profile_yaml=profile_yaml_str,
-                        precomputed_context=cand_ctx,
-                        parsed_jd_override=syn_override,
-                    )
-                    syn_review = ProATSAuditEngine._build_deterministic_pro_review(syn_rep)
-                    syn_rep["ai_pro_review_markdown"] = syn_review
-                    syn_score = float(syn_rep["overall_score"])
-                    on_demand_item = {
-                        "db_job_id": None,
-                        "job_apply_url": c_url,
-                        "career_portal_url": c_url,
-                        "linkedin_jobs_url": c_li,
-                        "naukri_jobs_url": c_nk,
-                        "company_name": c_clean,
-                        "company_group": "Target Enterprise",
-                        "source_channel": "Direct & Platforms",
-                        "job_id": syn_override["job_id"],
-                        "title": syn_override["title"],
-                        "work_mode": "Hybrid / Onsite",
-                        "location": "Global / India / Remote",
-                        "experience_asked": syn_override["experience_asked"],
-                        "experience_fit": True,
-                        "match_score": syn_score,
-                        "match_category": "Exact Match" if syn_score >= 75.0 else "Action Needed",
-                        "is_cross_domain": False,
-                        "job_domain": candidate_domain or "Technology",
-                        "matched_skills": syn_rep.get("matched_keywords", skills_sample),
-                        "lag_skills": syn_rep.get("missing_must_haves", []),
-                        "framing_opportunities": syn_rep.get("framing_opportunities", []),
-                        "skills_required": skills_sample,
-                        "raw_markdown": syn_jd,
-                        "raw_description": syn_jd,
-                        "suggestion": "Apply Directly",
-                        "tailoring_tip": f"Active target requisition for {c_clean}. Review open roles across Career Portal, LinkedIn, and Naukri.",
-                        "ats_score": syn_score,
-                        "ats_verdict": "SHORTLISTED" if syn_score >= 75.0 else "REVIEWABLE",
-                        "knockout_passed": True,
-                        "knockout_reasons": [f"{g['gate']} [{g['status']}]: {g['detail']}" for g in syn_rep.get("knockout_checks", [])],
-                        "must_have_matched": skills_sample,
-                        "must_have_missing": syn_rep.get("missing_must_haves", []),
-                        "nice_to_have_matched": [],
-                        "nice_to_have_missing": syn_rep.get("missing_nice_to_haves", []),
-                        "must_have_score": syn_rep["dimension_scores"].get("Must-Have Keywords (40%)", syn_score),
-                        "preferred_score": syn_rep["dimension_scores"].get("Preferred Stack (20%)", syn_score),
-                        "context_score": syn_rep["dimension_scores"].get("Semantic Role Fit (15%)", syn_score),
-                        "recency_score": syn_rep["dimension_scores"].get("ATS Parseability (10%)", 90.0),
-                        "quantification_score": syn_rep["dimension_scores"].get("STAR Impact & Metrics (15%)", 85.0),
-                        "seniority_score": 85.0,
-                        "ats_action_plan": [
-                            f"Pro ATS Score: {syn_score}% ({syn_rep.get('verdict')}) for {c_clean}.",
-                            "Tailor application to target official career portal, LinkedIn, and Naukri direct links."
-                        ],
-                        "ats_breakdown": {
-                            "ats_score": syn_score,
-                            "ats_verdict": "SHORTLISTED" if syn_score >= 75.0 else "REVIEWABLE",
-                            "knockout_passed": True,
-                            "dimension_scores": syn_rep["dimension_scores"],
-                            "section_scores": syn_rep.get("section_scores", {}),
-                        },
-                        "pro_ats_report": {
-                            **syn_rep,
-                            "findings": (syn_rep.get("findings") or [])[:15],
-                            "ai_pro_review_markdown": syn_review,
-                            "audit_engine": "Pro ATS Engine",
-                        },
-                    }
+            if missing_companies:
+                od_added = await asyncio.to_thread(
+                    cls._synthesize_on_demand_companies,
+                    missing_companies,
+                    prof_dict,
+                    cand_title,
+                    cand_ctx,
+                    resolved_md,
+                    profile_yaml_str,
+                    candidate_domain,
+                )
+                for on_demand_item in od_added:
                     all_results.append(on_demand_item)
-                    od_added.append(on_demand_item)
-                    if syn_score >= 75.0:
+                    if on_demand_item["ats_score"] >= 75.0:
                         exact_matches.append(on_demand_item)
                     else:
                         action_needed.append(on_demand_item)
@@ -1559,20 +1664,23 @@ class CompanyService:
             del_stmt = delete(AnalysisJobResult).where(AnalysisJobResult.user_id == user_id)
             await session.execute(del_stmt)
 
-            for item in all_results:
-                if item.get("db_job_id"):
-                    ajr = AnalysisJobResult(
-                        user_id=user_id,
-                        job_id=item["db_job_id"],
-                        match_score=item["match_score"],
-                        match_category=item["match_category"],
-                        experience_fit=item["experience_fit"],
-                        matched_skills=item["matched_skills"],
-                        lag_skills=item["lag_skills"],
-                        suggestion=item["suggestion"],
-                        tailoring_tip=item["tailoring_tip"]
-                    )
-                    session.add(ajr)
+            ajr_objects = [
+                AnalysisJobResult(
+                    user_id=user_id,
+                    job_id=item["db_job_id"],
+                    match_score=item["match_score"],
+                    match_category=item["match_category"],
+                    experience_fit=item["experience_fit"],
+                    matched_skills=item["matched_skills"],
+                    lag_skills=item["lag_skills"],
+                    suggestion=item["suggestion"],
+                    tailoring_tip=item["tailoring_tip"]
+                )
+                for item in all_results
+                if item.get("db_job_id")
+            ]
+            if ajr_objects:
+                session.add_all(ajr_objects)
             await session.commit()
         except Exception:
             pass

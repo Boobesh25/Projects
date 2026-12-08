@@ -599,6 +599,61 @@ experience:
     assert ctx2["matcher"].candidate_exp_years == 3.0
 
 
+def test_eval_cache_sidecar_meta_and_legacy_prefix_scan():
+    import os
+    import json
+    import api.main as api_main
+
+    uid = "unit-cache-sidecar-user"
+    api_main._invalidate_user_eval_cache(uid)
+    try:
+        sample_res = {
+            "total_analyzed": 1,
+            "exact_matches_count": 1,
+            "action_needed_count": 0,
+            "cross_domain_count": 0,
+            "divergent_count": 0,
+            "no_openings_count": 0,
+            "all_results": [{"db_job_id": "job-42", "ats_score": 88.0}],
+        }
+        api_main._save_user_eval_cache(uid, sample_res, active_db_count=5)
+
+        gz_p = api_main._eval_cache_gz_path(uid)
+        meta_p = api_main._eval_meta_path(uid)
+        legacy_p = api_main._eval_cache_path(uid)
+        assert os.path.exists(gz_p)
+        assert os.path.exists(meta_p)
+        assert not os.path.exists(legacy_p)
+
+        # Clear RAM cache and verify metadata loads without reading full gz payload
+        api_main._USER_EVAL_MEM_CACHE.clear()
+        meta = api_main._load_user_eval_meta(uid)
+        assert meta is not None
+        assert meta["evaluated_db_job_ids"] == ["job-42"]
+        assert meta["active_jobs_at_eval"] == 5
+        assert "results" not in meta
+
+        # Simulate legacy bloated uncompressed JSON with corrupt/unparsed tail inside results
+        api_main._invalidate_user_eval_cache(uid)
+        legacy_prefix = json.dumps({
+            "cache_version": api_main.EVAL_CACHE_SCHEMA_VERSION,
+            "evaluated_at": "2026-12-08T08:00:00",
+            "evaluated_date": "2026-12-08",
+            "evaluated_db_job_ids": ["legacy-1", "legacy-2"],
+            "active_jobs_at_eval": 2,
+            "results": {"huge": "x" * 2000},
+        })
+        with open(legacy_p, "w", encoding="utf-8") as f:
+            f.write(legacy_prefix)
+        legacy_meta = api_main._load_user_eval_meta(uid)
+        assert legacy_meta is not None
+        assert legacy_meta["evaluated_db_job_ids"] == ["legacy-1", "legacy-2"]
+        assert os.path.exists(meta_p)
+    finally:
+        api_main._invalidate_user_eval_cache(uid)
+
+
+
 
 
 
