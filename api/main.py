@@ -1019,10 +1019,11 @@ async def _execute_background_pro_analysis(
                 progress_callback=_on_progress,
             )
 
+        if _is_full_all_request(req):
+            await _save_user_eval_cache_async(user_id, final_dict)
+
         cur = _BACKGROUND_ANALYSIS_STATE.get(user_id)
         if cur and cur.get("task_id") == task_id:
-            cur["status"] = "COMPLETED"
-            cur["progress_pct"] = 100
             cur["total"] = final_dict.get("total_analyzed", len(cur["items_stream"]))
             cur["completed"] = len(final_dict.get("all_results", cur["items_stream"]))
             cur["stage"] = f"Pro ATS Audit Completed across {cur['completed']} position(s)."
@@ -1031,9 +1032,9 @@ async def _execute_background_pro_analysis(
             cur["cross_domain_count"] = final_dict.get("cross_domain_count", 0)
             cur["divergent_count"] = final_dict.get("divergent_count", 0)
             cur["no_openings_count"] = final_dict.get("no_openings_count", 0)
+            cur["progress_pct"] = 100
+            cur["status"] = "COMPLETED"
 
-        if _is_full_all_request(req):
-            await _save_user_eval_cache_async(user_id, final_dict)
         del final_dict
         import gc
         gc.collect()
