@@ -1,8 +1,9 @@
-"""LLM client using Google's native Gemini SDK via LangChain."""
+"""LLM client using Google Vertex AI via LangChain's unified Gemini SDK."""
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import BaseMessage
 from src.config.settings import settings
+from src.config.vertex import get_vertex_llm_kwargs, normalize_vertex_model
 from src.graph.usage_tracker import UsageTrackingCallback
 
 
@@ -10,24 +11,19 @@ def get_llm(
     temperature: float = 0.2,
     user_id: str = "",
     node_name: str = "unknown",
-    api_key: str = "",
 ) -> ChatGoogleGenerativeAI:
-    """Get the Gemini LLM client with usage tracking callback using the provided API key."""
-    effective_key = (api_key or settings.gemini_api_key).strip()
-    if not effective_key:
-        raise ValueError("Google Gemini API key is missing. Please configure your API key.")
-
+    """Get the Vertex AI Gemini LLM client with usage tracking callback."""
     callbacks = []
     if user_id:
         callbacks.append(UsageTrackingCallback(user_id=user_id, node_name=node_name))
 
     return ChatGoogleGenerativeAI(
-        model=settings.gemini_model,
-        google_api_key=effective_key,
+        model=normalize_vertex_model(settings.gemini_model),
         temperature=temperature,
         max_output_tokens=8192,
         max_retries=3,
         callbacks=callbacks,
+        **get_vertex_llm_kwargs(),
     )
 
 

@@ -51,7 +51,6 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name VARCHAR(256)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(512)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(32) DEFAULT 'google'",
-            "ALTER TABLE users ADD COLUMN IF NOT EXISTS encrypted_api_key TEXT",
             # Session support
             "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS session_id VARCHAR(64) DEFAULT 'default'",
         ]

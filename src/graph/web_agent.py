@@ -24,11 +24,10 @@ async def run_web_researcher(
     instruction: str,
     context_findings: str = "",
     user_id: str = "",
-    api_key: str = "",
 ) -> AgentFinding:
     """Execute live web search for a given instruction."""
     logger.info("web_researcher_start", task_id=task_id, instruction=instruction)
-    llm = get_llm(temperature=0.1, user_id=user_id, node_name="web_researcher", api_key=api_key)
+    llm = get_llm(temperature=0.1, user_id=user_id, node_name="web_researcher")
     tools = get_mcp_tools()
     
     agent = create_react_agent(

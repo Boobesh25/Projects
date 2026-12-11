@@ -1,7 +1,7 @@
 # LangGraph + LangChain
 langgraph>=0.2.0
 langchain-core>=0.3.0
-langchain-google-genai>=2.0.0
+langchain-google-genai>=4.0.0
 
 # Backend
 fastapi>=0.115.0
@@ -21,8 +21,9 @@ pandas>=2.2.0
 # Vector Store
 qdrant-client>=1.9.0
 
-# Embeddings (Google Gemini)
+# Embeddings & Security (Google Vertex AI / Model Armor)
 google-genai>=1.0.0
+google-cloud-modelarmor>=0.2.0
 
 # Document Processing
 python-docx>=1.1.0

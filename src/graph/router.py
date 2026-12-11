@@ -36,10 +36,9 @@ Respond strictly with valid JSON matching the ExecutionPlan schema.
 async def plan_execution(
     messages: list,
     user_id: str = "",
-    api_key: str = "",
 ) -> ExecutionPlan:
     """Analyze messages and generate an ExecutionPlan."""
-    llm = get_llm(temperature=0.0, user_id=user_id, node_name="smart_router", api_key=api_key)
+    llm = get_llm(temperature=0.0, user_id=user_id, node_name="smart_router")
     
     # Try structured output first
     try:

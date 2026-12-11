@@ -22,22 +22,7 @@ class GoogleAuthResponse(BaseModel):
     token: str
     history: list[dict] = []
     message: str
-    has_api_key: bool = False
-    masked_key: str = ""
     is_super_admin: bool = False
-
-
-class ApiKeyUpdateRequest(BaseModel):
-    """Request to save/update user's Google Gemini API key."""
-    api_key: str = Field(..., min_length=1, max_length=256)
-
-
-class ApiKeyStatusResponse(BaseModel):
-    """Safe response for user API key status (never exposes raw key)."""
-    user_id: str
-    has_api_key: bool
-    masked_key: str = ""
-    message: str = ""
 
 
 class StorageUsageResponse(BaseModel):
@@ -89,13 +74,10 @@ class DocumentDeleteResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     """Synchronous chat request."""
-    user_id: str = Field(..., min_length=1)
+    user_id: str = ""
     message: str = Field(..., min_length=1)
     session_id: str | None = None
     include_shared: bool = True
-    langsmith_tracing: bool = False
-    langsmith_api_key: str = ""
-    langsmith_project: str = ""
 
 
 

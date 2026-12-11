@@ -32,10 +32,9 @@ RULES:
 async def synthesize_response(
     state: MultiAgentState,
     user_id: str = "",
-    api_key: str = "",
 ) -> str:
     """Synthesize final response from accumulated agent findings."""
-    llm = get_llm(temperature=0.2, user_id=user_id, node_name="response_synthesizer", api_key=api_key)
+    llm = get_llm(temperature=0.2, user_id=user_id, node_name="response_synthesizer")
 
     plan = state.plan
     query = plan.standalone_query if plan else "User query"

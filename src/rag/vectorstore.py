@@ -142,7 +142,6 @@ class VectorStoreService:
         chunks: list[str],
         filename: str,
         document_id: str | None = None,
-        api_key: str = "",
     ) -> int:
         """
         Store chunks with full replacement (first upload or force re-upload).
@@ -153,7 +152,7 @@ class VectorStoreService:
         if document_id is None:
             document_id = str(uuid.uuid4())
 
-        embeddings = embedder.embed(chunks, api_key=api_key)
+        embeddings = embedder.embed(chunks)
 
         points = [
             PointStruct(
@@ -182,7 +181,6 @@ class VectorStoreService:
         user_id: str,
         hierarchical_chunks: list[dict],
         filename: str,
-        api_key: str = "",
     ) -> tuple[int, list[dict]]:
         """
         Store parent-child chunks with stream embed + upsert.
@@ -224,7 +222,7 @@ class VectorStoreService:
         child_texts = [c["child_content"] for c in hierarchical_chunks]
         total_upserted = 0
 
-        for batch_indices, batch_embeddings in embedder.embed_streaming(child_texts, api_key=api_key):
+        for batch_indices, batch_embeddings in embedder.embed_streaming(child_texts):
             batch_points = [
                 PointStruct(
                     id=str(_uuid.uuid4()),
@@ -265,7 +263,6 @@ class VectorStoreService:
         user_id: str,
         chunks: list[str],
         filename: str,
-        api_key: str = "",
     ) -> UpdateStats:
         """
         Incremental update: only embed chunks whose content hash doesn't exist yet.
@@ -298,7 +295,7 @@ class VectorStoreService:
         # Embed and store new chunks only
         if to_add:
             new_texts = [new_hashes[h] for h in to_add]
-            embeddings = embedder.embed(new_texts, api_key=api_key)
+            embeddings = embedder.embed(new_texts)
 
             document_id = str(uuid.uuid4())
             points = [
@@ -345,7 +342,6 @@ class VectorStoreService:
         query_text: str,
         n_results: int = 5,
         filename_filter: str | None = None,
-        api_key: str = "",
         include_shared: bool = True,
     ) -> list[dict]:
         """
@@ -377,7 +373,7 @@ class VectorStoreService:
                 must=[FieldCondition(key="filename", match=MatchValue(value=filename_filter))]
             )
 
-        query_vector = embedder.embed_query(query_text, api_key=api_key)
+        query_vector = embedder.embed_query(query_text)
         candidates: dict[str, dict] = {}
         total_vector_hits = 0
         total_keyword_hits = 0

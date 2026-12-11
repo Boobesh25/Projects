@@ -82,7 +82,7 @@ def create_sql_tools(user_id: str, include_shared: bool = True):
 
 # ─── RAG Tools (created per user) ────────────────────────────────────────────
 
-def create_rag_tools(user_id: str, api_key: str = "", include_shared: bool = True):
+def create_rag_tools(user_id: str, include_shared: bool = True):
     """Create user-bound RAG tools (searching user and shared collections)."""
 
     _search_call_count = {"count": 0}
@@ -129,7 +129,6 @@ def create_rag_tools(user_id: str, api_key: str = "", include_shared: bool = Tru
                 user_id,
                 query,
                 n_results=5,
-                api_key=api_key,
                 include_shared=include_shared,
             )
         except Exception as e:
@@ -146,13 +145,13 @@ def create_rag_tools(user_id: str, api_key: str = "", include_shared: bool = Tru
     return [list_uploaded_documents, search_documents]
 
 
-def get_all_tools(user_id: str, api_key: str = "", include_shared: bool = True) -> list:
+def get_all_tools(user_id: str, include_shared: bool = True) -> list:
     """Get all tools for a user (local + MCP-backed)."""
     from src.mcp.client import get_mcp_tools
     return (
         [calculator]
         + create_sql_tools(user_id, include_shared=include_shared)
-        + create_rag_tools(user_id, api_key=api_key, include_shared=include_shared)
+        + create_rag_tools(user_id, include_shared=include_shared)
         + get_mcp_tools()
     )
 

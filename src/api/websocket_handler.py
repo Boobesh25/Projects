@@ -9,6 +9,7 @@ from src.database.repository import ChatRepository
 from src.graph.workflow import build_graph
 from src.graph.answer_cache import get_cached_answer, set_cached_answer, invalidate_user_cache
 from src.config.settings import settings
+from src.config.model_armor import check_input_guardrail
 
 logger = structlog.get_logger(__name__)
 
@@ -71,7 +72,15 @@ async def handle_websocket(websocket: WebSocket, user_id: str):
 
             # ─── Switch session ───────────────────────────────────
             if msg_type == "switch_session":
+                from src.database.repository import ChatSessionRepo
                 new_session_id = payload.get("session_id")
+                if new_session_id and not await ChatSessionRepo.session_exists(user_id, new_session_id):
+                    await websocket.send_json({
+                        "type": "error",
+                        "content": "Chat session not found.",
+                        "agent_name": "system",
+                    })
+                    continue
                 current_session_id = new_session_id
                 messages = []
                 if current_session_id:
@@ -119,6 +128,21 @@ async def handle_websocket(websocket: WebSocket, user_id: str):
                             f"Please try again tomorrow. This limit helps manage API costs."
                         ),
                         "agent_name": "system",
+                    })
+                    continue
+
+                # ─── Model Armor Input Guardrail (before cache & workflow) ──
+                await websocket.send_json({
+                    "type": "status",
+                    "content": "🛡️ Model Armor: Screening input prompt...",
+                    "agent_name": None,
+                })
+                guardrail = await check_input_guardrail(user_content)
+                if not guardrail.allowed:
+                    await websocket.send_json({
+                        "type": "response",
+                        "content": guardrail.message,
+                        "agent_name": "guardrail",
                     })
                     continue
 

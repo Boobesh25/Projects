@@ -1,4 +1,4 @@
-name: Nightly Multi-Agent & RAG Evaluation
+name: Nightly Multi-Agent, Security & RAG Evaluation
 
 on:
   schedule:
@@ -11,8 +11,41 @@ on:
         default: 'ci_eval_test_user'
 
 jobs:
+  unit-and-security-tests:
+    name: 🧪 Auth, Model Armor & Flow Tests (Pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio httpx
+          pip install -r requirements.txt
+
+      - name: Run Pytest (Auth, Model Armor & Chat Flow)
+        env:
+          PYTHONPATH: "."
+          JWT_SECRET: "ci-test-secret-key-minimum-32-bytes"
+          GOOGLE_CLOUD_PROJECT: "ci-test-project"
+          GOOGLE_CLOUD_LOCATION: "us-central1"
+          MODEL_ARMOR_ENABLED: "false"
+          DATABASE_URL: "postgresql+asyncpg://postgres:pass@localhost:5432/test"
+          REDIS_URL: "redis://localhost:6379"
+        run: |
+          pytest tests/ -v
+
   rag-eval:
-    name: 📊 Run RAGAS & Multi-Agent Benchmark
+    name: 📊 Run RAGAS, Multi-Agent & Guardrail Benchmark
+    needs: unit-and-security-tests
+    if: ${{ secrets.GOOGLE_CLOUD_PROJECT != '' || secrets.VERTEX_API_KEY != '' }}
     runs-on: ubuntu-latest
 
     # Ephemeral service containers spun up in GitHub cloud runner for eval
@@ -65,24 +98,35 @@ jobs:
       - name: Seed Evaluation Data (Postgres Tables & Qdrant Vectors)
         env:
           PYTHONPATH: "."
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_CLOUD_PROJECT: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+          GOOGLE_CLOUD_LOCATION: ${{ vars.GOOGLE_CLOUD_LOCATION || 'us-central1' }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          VERTEX_API_KEY: ${{ secrets.VERTEX_API_KEY }}
           DATABASE_URL: "postgresql+asyncpg://postgres:MySecretPassword123@127.0.0.1:5432/genai_chat"
-          REDIS_URL: "redis://:MyRedisPassword123@127.0.0.1:6379"
+          REDIS_URL: "redis://127.0.0.1:6379"
           QDRANT_HOST: "localhost"
           QDRANT_PORT: "6333"
         run: |
           python -m eval.seed_eval_data "${{ github.event.inputs.user_id || 'ci_eval_test_user' }}"
 
-      - name: Run Multi-Agent Evaluation & Benchmark
+      - name: Run Multi-Agent, Guardrail & RAG Evaluation
         env:
           PYTHONPATH: "."
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          JWT_SECRET: "eval-ci-secret-key-minimum-32-bytes"
+          GOOGLE_CLOUD_PROJECT: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+          GOOGLE_CLOUD_LOCATION: ${{ vars.GOOGLE_CLOUD_LOCATION || 'us-central1' }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          VERTEX_API_KEY: ${{ secrets.VERTEX_API_KEY }}
+          MODEL_ARMOR_ENABLED: ${{ vars.MODEL_ARMOR_ENABLED || 'true' }}
+          MODEL_ARMOR_LOCATION: ${{ vars.MODEL_ARMOR_LOCATION || 'us-central1' }}
+          MODEL_ARMOR_TEMPLATE_ID: ${{ vars.MODEL_ARMOR_TEMPLATE_ID || 'jail-break-temp' }}
+          MODEL_ARMOR_FAIL_OPEN: "false"
           DATABASE_URL: "postgresql+asyncpg://postgres:MySecretPassword123@127.0.0.1:5432/genai_chat"
-          REDIS_URL: "redis://:MyRedisPassword123@127.0.0.1:6379"
+          REDIS_URL: "redis://127.0.0.1:6379"
           QDRANT_HOST: "localhost"
           QDRANT_PORT: "6333"
         run: |
-          python -m eval.run_eval --user_id "${{ github.event.inputs.user_id || 'ci_eval_test_user' }}"
+          python -m eval.run_eval --user_id "${{ github.event.inputs.user_id || 'ci_eval_test_user' }}" --strict
 
       - name: Upload Evaluation Artifacts
         if: always()

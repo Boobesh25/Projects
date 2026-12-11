@@ -4,8 +4,10 @@ import json
 import hashlib
 import asyncio
 import uuid
-from fastapi import APIRouter, WebSocket, UploadFile, File, Form, HTTPException, BackgroundTasks, Request
+from fastapi import APIRouter, WebSocket, UploadFile, File, Form, HTTPException, BackgroundTasks, Request, Depends
 import structlog
+
+from src.api.auth import get_current_user, assert_user_access
 
 from src.api.schemas import (
     ConnectRequest,
@@ -18,8 +20,6 @@ from src.api.schemas import (
     DocumentDeleteResponse,
     ChatRequest,
     ChatResponse,
-    ApiKeyUpdateRequest,
-    ApiKeyStatusResponse,
     StorageUsageResponse,
 )
 from src.api.websocket_handler import handle_websocket, manager
@@ -31,6 +31,8 @@ from src.rag.vectorstore import vectorstore, _content_hash
 from src.rag.embeddings import embedder
 from src.graph.answer_cache import invalidate_user_cache
 from src.config.settings import settings
+from src.config.vertex import is_vertex_configured
+from src.config.model_armor import check_input_guardrail
 from qdrant_client.models import PointStruct
 
 logger = structlog.get_logger(__name__)
@@ -51,7 +53,13 @@ def _file_hash(content: bytes) -> str:
 
 @router.post("/connect", response_model=ConnectResponse)
 async def connect_user(req: ConnectRequest):
-    """Register or reconnect a user. Returns JWT token."""
+    """Register or reconnect a user (disabled unless ALLOW_LOCAL_CONNECT=true)."""
+    if not settings.allow_local_connect:
+        raise HTTPException(
+            status_code=403,
+            detail="Direct local connect is disabled. Please sign in with Google.",
+        )
+
     from src.api.auth import create_token
 
     existed, _ = await ChatRepository.get_or_create_user(req.user_id)
@@ -120,8 +128,6 @@ async def google_auth(req: GoogleAuthRequest):
 
     logger.info("google_auth_success", user_id=user.id, email=google_user["email"], new_user=not existed)
 
-    # Check if user already has an API key configured
-    has_key, masked = await ChatRepository.get_user_api_key_status(user.id)
     is_admin = settings.is_super_admin(google_user["email"])
 
     return GoogleAuthResponse(
@@ -133,8 +139,6 @@ async def google_auth(req: GoogleAuthRequest):
         token=token,
         history=[{"role": m["role"], "content": m["content"], "agent_name": m.get("agent_name")} for m in history],
         message="Welcome back!" if existed else "Account created successfully!",
-        has_api_key=has_key,
-        masked_key=masked,
         is_super_admin=is_admin,
     )
 
@@ -142,8 +146,9 @@ async def google_auth(req: GoogleAuthRequest):
 # ─── Storage Quota Endpoint ───────────────────────────────────────────────────
 
 @router.get("/user/{user_id}/storage-usage", response_model=StorageUsageResponse)
-async def get_storage_usage(user_id: str):
+async def get_storage_usage(user_id: str, current_user: str = Depends(get_current_user)):
     """Return storage quota and usage details for a user."""
+    user_id = assert_user_access(user_id, current_user)
     used_bytes = await DocumentRegistryRepo.get_user_storage_bytes(user_id)
     user_obj = await ChatRepository.get_user(user_id)
     is_admin = settings.is_super_admin(user_obj.email if user_obj else None)
@@ -156,53 +161,6 @@ async def get_storage_usage(user_id: str):
         quota_mb=quota,
         is_unlimited=(quota == 0 or is_admin),
         is_super_admin=is_admin,
-    )
-
-
-# ─── User API Key Management (BYOK) ──────────────────────────────────────────
-
-@router.get("/user/{user_id}/api-key", response_model=ApiKeyStatusResponse)
-async def get_user_api_key_status_endpoint(user_id: str):
-    """Return user's API key status and masked preview."""
-    has_key, masked = await ChatRepository.get_user_api_key_status(user_id)
-    return ApiKeyStatusResponse(
-        user_id=user_id,
-        has_api_key=has_key,
-        masked_key=masked,
-        message="Active" if has_key else "No API key configured",
-    )
-
-
-@router.post("/user/{user_id}/api-key", response_model=ApiKeyStatusResponse)
-async def save_user_api_key_endpoint(user_id: str, req: ApiKeyUpdateRequest):
-    """Validate user API key with Google AI Studio, encrypt with AES/Fernet, and store in DB."""
-    from src.config.security import validate_gemini_api_key, mask_api_key
-
-    is_valid, err = validate_gemini_api_key(req.api_key)
-    if not is_valid:
-        raise HTTPException(status_code=400, detail=err or "Invalid Google Gemini API key.")
-
-    await ChatRepository.set_user_api_key(user_id, req.api_key)
-    masked = mask_api_key(req.api_key)
-    logger.info("byok_key_saved", user_id=user_id, masked=masked)
-    return ApiKeyStatusResponse(
-        user_id=user_id,
-        has_api_key=True,
-        masked_key=masked,
-        message="API key validated and securely saved.",
-    )
-
-
-@router.delete("/user/{user_id}/api-key", response_model=ApiKeyStatusResponse)
-async def delete_user_api_key_endpoint(user_id: str):
-    """Remove user's stored API key."""
-    await ChatRepository.set_user_api_key(user_id, None)
-    logger.info("byok_key_deleted", user_id=user_id)
-    return ApiKeyStatusResponse(
-        user_id=user_id,
-        has_api_key=False,
-        masked_key="",
-        message="API key removed.",
     )
 
 
@@ -325,11 +283,12 @@ async def google_login_page(request: Request, redirect_to: str = ""):
 
 @router.post("/upload", response_model=FileUploadResponse)
 async def upload_document(
-    user_id: str = Form(...),
+    user_id: str = Form(default=""),
     file: UploadFile = File(...),
     force: bool = Form(default=False),
     is_shared: bool = Form(default=False),
     background_tasks: BackgroundTasks = None,
+    current_user: str = Depends(get_current_user),
 ):
     """
     Upload a document.
@@ -339,6 +298,7 @@ async def upload_document(
 
     Set force=true to re-upload a duplicate file.
     """
+    user_id = assert_user_access(user_id, current_user)
     filename = file.filename or "unknown.txt"
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
@@ -380,14 +340,10 @@ async def upload_document(
                     ),
                 )
 
-    # ─── Check User API Key ─────────────────────────────────────────────
-    user_api_key = await ChatRepository.get_user_api_key(user_id)
-    effective_api_key = (user_api_key or settings.gemini_api_key).strip()
-    if not effective_api_key:
-        raise HTTPException(
-            status_code=400,
-            detail="Google Gemini API key is missing. Please configure your API key in settings before uploading documents.",
-        )
+    # ─── Check Vertex AI Configuration ──────────────────────────────────
+    configured, config_err = is_vertex_configured()
+    if not configured:
+        raise HTTPException(status_code=503, detail=config_err)
 
     # ─── Deduplication & Incremental Check ──────────────────────────────
     file_hash = _file_hash(content)
@@ -903,14 +859,16 @@ async def _process_structured_upload_bg(
 
 
 @router.get("/upload-status/{user_id}")
-async def get_upload_status(user_id: str):
+async def get_upload_status(user_id: str, current_user: str = Depends(get_current_user)):
     """Check status of background uploads."""
+    user_id = assert_user_access(user_id, current_user)
     return {"user_id": user_id, "pending": _upload_status.get(user_id, {})}
 
 
 @router.delete("/upload-status/{user_id}/{filename}")
-async def clear_upload_status(user_id: str, filename: str):
+async def clear_upload_status(user_id: str, filename: str, current_user: str = Depends(get_current_user)):
     """Clear a failed upload status."""
+    user_id = assert_user_access(user_id, current_user)
     if user_id in _upload_status:
         _upload_status[user_id].pop(filename, None)
     return {"cleared": True}
@@ -918,14 +876,16 @@ async def clear_upload_status(user_id: str, filename: str):
 
 @router.post("/reupload")
 async def reupload_document(
-    user_id: str = Form(...),
+    user_id: str = Form(default=""),
     file: UploadFile = File(...),
+    current_user: str = Depends(get_current_user),
 ):
     """
     Re-upload an updated document. Uses incremental embedding —
     only re-embeds chunks whose content actually changed.
     Returns stats showing how many embeddings were saved.
     """
+    user_id = assert_user_access(user_id, current_user)
     filename = file.filename or "unknown.txt"
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
@@ -997,31 +957,10 @@ async def reupload_document(
     }
 
 
-def _get_langsmith_tracer(
-    api_key: str = "",
-    project_name: str = "",
-    tracing_enabled: bool = False,
-):
-    """Dynamically configure LangSmith tracer callback if enabled."""
-    is_enabled = tracing_enabled or settings.langchain_tracing_v2
-    effective_key = (api_key or settings.langchain_api_key).strip()
-    effective_project = (project_name or settings.langchain_project).strip() or "genai_chat_project"
-
-    if is_enabled and effective_key:
-        try:
-            from langsmith import Client
-            from langchain_core.tracers import LangChainTracer
-            client = Client(api_key=effective_key, endpoint=settings.langsmith_endpoint)
-            return LangChainTracer(project_name=effective_project, client=client)
-        except Exception as e:
-            logger.warning("langsmith_tracer_init_error", error=str(e))
-    return None
-
-
 # ─── Synchronous Chat (REST) ─────────────────────────────────────────────────
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, current_user: str = Depends(get_current_user)):
     """
     Synchronous chat endpoint — runs the agent and returns the answer.
     Auto-creates a session if none provided. Simpler and more reliable than WebSocket.
@@ -1031,24 +970,22 @@ async def chat(req: ChatRequest):
     from src.graph.answer_cache import get_cached_answer, set_cached_answer
     from langchain_core.messages import HumanMessage, AIMessage
 
-    user_id = req.user_id
+    user_id = assert_user_access(req.user_id, current_user)
     user_content = req.message.strip()
-    session_id = req.session_id
+    session_id = (req.session_id or "").strip() or None
     session_title = None
 
     if not user_content:
         raise HTTPException(status_code=400, detail="Empty message.")
 
-    # ─── Check API key ────────────────────────────────────────────────
-    user_api_key = await ChatRepository.get_user_api_key(user_id)
-    effective_api_key = (user_api_key or settings.gemini_api_key).strip()
-    if not effective_api_key:
+    if session_id and not await ChatSessionRepo.session_exists(user_id, session_id):
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+
+    # ─── Check Vertex AI configuration ────────────────────────────────
+    configured, config_err = is_vertex_configured()
+    if not configured:
         return ChatResponse(
-            answer=(
-                "⚠️ **Google Gemini API Key Required**\n\n"
-                "Please configure your free Gemini API key in the sidebar settings to start chatting. "
-                "Get one instantly at [Google AI Studio](https://aistudio.google.com/apikey)."
-            ),
+            answer=f"⚠️ **Vertex AI Not Configured**\n\n{config_err}",
             session_id=session_id or "none",
         )
 
@@ -1061,6 +998,15 @@ async def chat(req: ChatRequest):
                 f"({settings.daily_message_limit} messages/day). Try again tomorrow."
             ),
             session_id=session_id or "none",
+        )
+
+    # ─── Model Armor Input Guardrail (before cache & agent workflow) ──
+    guardrail = await check_input_guardrail(user_content)
+    if not guardrail.allowed:
+        return ChatResponse(
+            answer=guardrail.message,
+            session_id=session_id or "none",
+            trace="🛡️ Model Armor: Blocked by input guardrail",
         )
 
     # ─── Check cache early ────────────────────────────────────────────
@@ -1091,7 +1037,7 @@ async def chat(req: ChatRequest):
 
     # ─── Run multi-agent graph ────────────────────────────────────────
     from src.graph.state import MultiAgentState
-    agent = build_graph(user_id=user_id, api_key=effective_api_key, include_shared=req.include_shared)
+    agent = build_graph(user_id=user_id, include_shared=req.include_shared)
     trace_steps = []
     final_answer = ""
 
@@ -1099,13 +1045,10 @@ async def chat(req: ChatRequest):
         "recursion_limit": 40,
         "metadata": {
             "user_id": user_id,
-            "project": req.langsmith_project or settings.langchain_project,
+            "project": settings.langchain_project,
         },
-        "tags": [f"user:{user_id}", f"project:{req.langsmith_project or settings.langchain_project}"],
+        "tags": [f"user:{user_id}", f"project:{settings.langchain_project}"],
     }
-    ls_tracer = _get_langsmith_tracer(req.langsmith_api_key, req.langsmith_project, req.langsmith_tracing)
-    if ls_tracer:
-        run_config["callbacks"] = [ls_tracer]
 
     try:
         init_state = MultiAgentState(
@@ -1140,7 +1083,7 @@ async def chat(req: ChatRequest):
 
 
 @router.post("/chat/stream")
-async def chat_stream(req: ChatRequest):
+async def chat_stream(req: ChatRequest, current_user: str = Depends(get_current_user)):
     """
     Streaming chat endpoint via Server-Sent Events (SSE).
     Emits live status updates as the agent works, then the final answer.
@@ -1151,21 +1094,39 @@ async def chat_stream(req: ChatRequest):
     from src.graph.answer_cache import get_cached_answer, set_cached_answer
     from langchain_core.messages import HumanMessage, AIMessage
 
-    async def event_generator():
-        user_id = req.user_id
-        user_content = req.message.strip()
-        session_id = req.session_id
-        session_title = None
+    user_id = assert_user_access(req.user_id, current_user)
+    user_content = req.message.strip()
+    initial_session_id = (req.session_id or "").strip() or None
 
-        if not user_content:
-            yield f"data: {json.dumps({'type': 'answer', 'content': 'Empty message.', 'session_id': session_id or 'none'})}\n\n"
-            return
+    if not user_content:
+        raise HTTPException(status_code=400, detail="Empty message.")
+
+    if initial_session_id and not await ChatSessionRepo.session_exists(user_id, initial_session_id):
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+
+    async def event_generator():
+        session_id = initial_session_id
+        session_title = None
 
         # Daily limit
         daily_count = await ChatRepository.get_daily_message_count(user_id)
         if daily_count >= settings.daily_message_limit:
             msg = f"⚠️ Daily message limit reached ({settings.daily_message_limit}/day). Try again tomorrow."
             yield f"data: {json.dumps({'type': 'answer', 'content': msg, 'session_id': session_id or 'none'})}\n\n"
+            return
+
+        # ─── Check Vertex AI configuration ────────────────────────────────
+        configured, config_err = is_vertex_configured()
+        if not configured:
+            msg = f"⚠️ **Vertex AI Not Configured**\n\n{config_err}"
+            yield f"data: {json.dumps({'type': 'answer', 'content': msg, 'session_id': session_id or 'none'})}\n\n"
+            return
+
+        # ─── Model Armor Input Guardrail (before cache & agent workflow) ──
+        yield f"data: {json.dumps({'type': 'status', 'content': '🛡️ Model Armor: Screening input prompt...'})}\n\n"
+        guardrail = await check_input_guardrail(user_content)
+        if not guardrail.allowed:
+            yield f"data: {json.dumps({'type': 'answer', 'content': guardrail.message, 'session_id': session_id or 'none', 'trace': '🛡️ Model Armor: Blocked by input guardrail'})}\n\n"
             return
 
         # Cache check early
@@ -1197,22 +1158,10 @@ async def chat_stream(req: ChatRequest):
                 messages.append(AIMessage(content=m["content"]))
         messages.append(HumanMessage(content=user_content))
 
-        # ─── Check API key ────────────────────────────────────────────────
-        user_api_key = await ChatRepository.get_user_api_key(user_id)
-        effective_api_key = (user_api_key or settings.gemini_api_key).strip()
-        if not effective_api_key:
-            msg = (
-                "⚠️ **Google Gemini API Key Required**\n\n"
-                "Please configure your free Gemini API key in the sidebar settings to start chatting. "
-                "Get one instantly at [Google AI Studio](https://aistudio.google.com/apikey)."
-            )
-            yield f"data: {json.dumps({'type': 'answer', 'content': msg, 'session_id': session_id or 'none'})}\n\n"
-            return
-
         yield f"data: {json.dumps({'type': 'status', 'content': '🎯 Smart Router: Analyzing intent and decomposing query...'})}\n\n"
 
         from src.graph.state import MultiAgentState
-        agent = build_graph(user_id=user_id, api_key=effective_api_key, include_shared=req.include_shared)
+        agent = build_graph(user_id=user_id, include_shared=req.include_shared)
         trace_steps = []
         final_answer = ""
 
@@ -1220,13 +1169,10 @@ async def chat_stream(req: ChatRequest):
             "recursion_limit": 40,
             "metadata": {
                 "user_id": user_id,
-                "project": req.langsmith_project or settings.langchain_project,
+                "project": settings.langchain_project,
             },
-            "tags": [f"user:{user_id}", f"project:{req.langsmith_project or settings.langchain_project}"],
+            "tags": [f"user:{user_id}", f"project:{settings.langchain_project}"],
         }
-        ls_tracer = _get_langsmith_tracer(req.langsmith_api_key, req.langsmith_project, req.langsmith_tracing)
-        if ls_tracer:
-            run_config["callbacks"] = [ls_tracer]
 
         try:
             init_state = MultiAgentState(
@@ -1317,39 +1263,49 @@ def _tool_friendly(tool_name: str) -> str:
 # ─── Session Management ──────────────────────────────────────────────────────
 
 @router.post("/sessions/{user_id}")
-async def create_session(user_id: str):
+async def create_session(user_id: str, current_user: str = Depends(get_current_user)):
     """Create a new chat session for a user."""
+    user_id = assert_user_access(user_id, current_user)
     from src.database.repository import ChatSessionRepo
     session = await ChatSessionRepo.create_session(user_id)
     return session
 
 
 @router.get("/sessions/{user_id}")
-async def list_sessions(user_id: str):
+async def list_sessions(user_id: str, current_user: str = Depends(get_current_user)):
     """List all chat sessions for a user."""
+    user_id = assert_user_access(user_id, current_user)
     from src.database.repository import ChatSessionRepo
     sessions = await ChatSessionRepo.list_sessions(user_id)
     return {"user_id": user_id, "sessions": sessions}
 
 
 @router.delete("/sessions/{user_id}/{session_id}")
-async def delete_session(user_id: str, session_id: str):
+async def delete_session(user_id: str, session_id: str, current_user: str = Depends(get_current_user)):
     """Delete a chat session and its messages."""
+    user_id = assert_user_access(user_id, current_user)
     from src.database.repository import ChatSessionRepo
+    if not await ChatSessionRepo.session_exists(user_id, session_id):
+        raise HTTPException(status_code=404, detail="Chat session not found.")
     await ChatSessionRepo.delete_session(user_id, session_id)
     return {"deleted": True, "session_id": session_id}
 
 
 @router.get("/sessions/{user_id}/{session_id}/history")
-async def get_session_history(user_id: str, session_id: str):
+async def get_session_history(user_id: str, session_id: str, current_user: str = Depends(get_current_user)):
     """Get chat history for a specific session."""
+    user_id = assert_user_access(user_id, current_user)
+    from src.database.repository import ChatSessionRepo
+    if not await ChatSessionRepo.session_exists(user_id, session_id):
+        raise HTTPException(status_code=404, detail="Chat session not found.")
     history = await ChatRepository.load_history(user_id, limit=50, session_id=session_id)
     return {"session_id": session_id, "messages": history}
 
 
 @router.get("/documents/{user_id}", response_model=DocumentListResponse)
-async def list_documents(user_id: str):
+async def list_documents(user_id: str, current_user: str = Depends(get_current_user)):
     """List all documents for a user, plus shared demo documents and storage usage."""
+    user_id = assert_user_access(user_id, current_user)
     user_docs = await DocumentRegistryRepo.get_all_documents(user_id)
     shared_docs = await DocumentRegistryRepo.get_shared_documents()
 
@@ -1394,8 +1350,9 @@ async def list_documents(user_id: str):
 
 
 @router.delete("/documents/{user_id}/{filename}", response_model=DocumentDeleteResponse)
-async def delete_document(user_id: str, filename: str, is_shared: bool = False):
+async def delete_document(user_id: str, filename: str, is_shared: bool = False, current_user: str = Depends(get_current_user)):
     """Delete a document from both storage and registry."""
+    user_id = assert_user_access(user_id, current_user)
     from src.database.repository import ParentChunkRepo
 
     target_user_id = user_id
@@ -1428,14 +1385,17 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str, token: str = ""
     """WebSocket endpoint. Requires valid JWT token as query param."""
     from src.api.auth import verify_ws_token
 
-    if token:
-        verified_user = verify_ws_token(token)
-        if verified_user and verified_user != user_id:
-            await websocket.close(code=4001, reason="Token doesn't match user_id")
-            return
-        if not verified_user:
-            await websocket.close(code=4001, reason="Invalid token")
-            return
+    if not token:
+        await websocket.close(code=4001, reason="Missing authentication token")
+        return
+
+    verified_user = verify_ws_token(token)
+    if not verified_user:
+        await websocket.close(code=4001, reason="Invalid or expired token")
+        return
+    if verified_user != user_id:
+        await websocket.close(code=4001, reason="Token doesn't match user_id")
+        return
 
     await handle_websocket(websocket, user_id)
 

@@ -26,13 +26,12 @@ async def run_document_expert(
     instruction: str,
     context_findings: str = "",
     user_id: str = "",
-    api_key: str = "",
     include_shared: bool = True,
 ) -> AgentFinding:
     """Execute document search and RAG extraction for a given instruction."""
     logger.info("doc_expert_start", task_id=task_id, instruction=instruction)
-    llm = get_llm(temperature=0.1, user_id=user_id, node_name="document_expert", api_key=api_key)
-    tools = create_rag_tools(user_id=user_id, api_key=api_key, include_shared=include_shared)
+    llm = get_llm(temperature=0.1, user_id=user_id, node_name="document_expert")
+    tools = create_rag_tools(user_id=user_id, include_shared=include_shared)
     
     agent = create_react_agent(
         model=llm,

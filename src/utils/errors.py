@@ -30,8 +30,7 @@ def classify_gemini_error(exc: Exception) -> FriendlyError:
                 "The system is cooling down briefly before accepting new queries."
             ),
             "action_hint": (
-                "💡 **What to do**: Please wait about 30 seconds before asking your next question. "
-                "If you have a Google Cloud or Google AI Studio billing project, adding your API key in the sidebar unlocks unlimited speed!"
+                "💡 **What to do**: Please wait about 30 seconds before asking your next question."
             ),
             "retry_suggested": True,
         }
@@ -52,18 +51,26 @@ def classify_gemini_error(exc: Exception) -> FriendlyError:
             "retry_suggested": True,
         }
 
-    # 3. Invalid or Expired API Key (400 / 401 / 403 / API_KEY_INVALID)
-    if "API_KEY_INVALID" in err_str or "401" in err_str or ("403" in err_str and "key" in err_str.lower()) or "api key is missing" in err_str.lower():
+    # 3. Invalid or Missing Vertex AI / GCP Credentials (401 / 403 / UNAUTHENTICATED / PERMISSION_DENIED)
+    if (
+        "API_KEY_INVALID" in err_str
+        or "UNAUTHENTICATED" in err_str
+        or "PERMISSION_DENIED" in err_str
+        or "401" in err_str
+        or ("403" in err_str and ("key" in err_str.lower() or "permission" in err_str.lower()))
+        or "vertex ai is not configured" in err_str.lower()
+        or "credentials" in err_str.lower()
+    ):
         return {
             "category": "auth_error",
-            "friendly_title": "🔑 API Key Needs Attention",
+            "friendly_title": "🔐 Vertex AI Authentication Needs Attention",
             "friendly_message": (
-                "We couldn't connect with the provided Google Gemini API key. "
-                "The key might be expired, mistyped, or disabled."
+                "We couldn't authenticate with Google Cloud Vertex AI. "
+                "The project ID, IAM role, service account credentials, or Vertex API key may be missing or expired."
             ),
             "action_hint": (
-                "💡 **What to do**: Check the **🔑 Gemini API Key** section in the sidebar. "
-                "You can generate a fresh free key in seconds at [Google AI Studio](https://aistudio.google.com/apikey)."
+                "💡 **What to do**: Verify `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and your GCP credentials "
+                "(`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT_JSON`, or ADC) in `.env`."
             ),
             "retry_suggested": False,
         }

@@ -1,10 +1,10 @@
-"""Generate metadata summaries for uploaded documents using Gemini."""
+"""Generate metadata summaries for uploaded documents using Vertex AI Gemini."""
 
-from google import genai
 from src.config.settings import settings
+from src.config.vertex import get_vertex_client, is_vertex_configured, normalize_vertex_model
 
 
-def generate_document_summary(filename: str, doc_type: str, api_key: str = "", **kwargs) -> str:
+def generate_document_summary(filename: str, doc_type: str, **kwargs) -> str:
     """
     Generate a brief summary of what the document contains.
     Used for routing decisions (CSV vs text, which doc to query).
@@ -12,14 +12,14 @@ def generate_document_summary(filename: str, doc_type: str, api_key: str = "", *
     For CSV: uses column names + 3 sample rows (that's all you need).
     For Text: uses beginning + middle + end of document for full coverage.
     """
-    key = (api_key or settings.gemini_api_key).strip()
-    if not key:
+    configured, _ = is_vertex_configured()
+    if not configured:
         if doc_type == "csv":
             columns = kwargs.get("columns", [])
             return f"CSV data with columns: {', '.join(columns)}."
         return f"Document: {filename}"
 
-    client = genai.Client(api_key=key)
+    client = get_vertex_client()
 
     if doc_type == "csv":
         prompt = _build_csv_prompt(filename, **kwargs)
@@ -28,7 +28,7 @@ def generate_document_summary(filename: str, doc_type: str, api_key: str = "", *
 
     try:
         response = client.models.generate_content(
-            model=settings.gemini_model,
+            model=normalize_vertex_model(settings.gemini_model),
             contents=prompt,
         )
         return response.text.strip()

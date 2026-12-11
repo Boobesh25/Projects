@@ -8,9 +8,14 @@ from pydantic import Field, field_validator
 class Settings(BaseSettings):
     """Central configuration for the application."""
 
-    # Google Gemini
+    # Google Vertex AI / Gemini
+    google_cloud_project: str = Field(default="", env="GOOGLE_CLOUD_PROJECT")
+    google_cloud_location: str = Field(default="us-central1", env="GOOGLE_CLOUD_LOCATION")
+    google_application_credentials: str = Field(default="", env="GOOGLE_APPLICATION_CREDENTIALS")
+    google_service_account_json: str = Field(default="", env="GOOGLE_SERVICE_ACCOUNT_JSON")
+    vertex_api_key: str = Field(default="", env="VERTEX_API_KEY")
     gemini_api_key: str = Field(default="", env="GEMINI_API_KEY")
-    gemini_model: str = Field(default="gemini-3.5-flash-lite", env="GEMINI_MODEL")
+    gemini_model: str = Field(default="gemini-2.5-flash", env="GEMINI_MODEL")
     gemini_base_url: str = Field(
         default="https://generativelanguage.googleapis.com/v1beta/openai/",
         env="GEMINI_BASE_URL",
@@ -29,6 +34,7 @@ class Settings(BaseSettings):
     # Auth
     jwt_secret: str = Field(default="change-me-in-production-use-a-random-string", env="JWT_SECRET")
     jwt_expiry_hours: int = Field(default=24, env="JWT_EXPIRY_HOURS")
+    allow_local_connect: bool = Field(default=False, env="ALLOW_LOCAL_CONNECT")
 
     # Google OAuth & URLs
     google_client_id: str = Field(default="", env="GOOGLE_CLIENT_ID")
@@ -50,7 +56,13 @@ class Settings(BaseSettings):
     redis_url: str = Field(default="redis://localhost:6379", env="REDIS_URL")
 
     # Embedding
-    embedding_model: str = Field(default="models/gemini-embedding-001", env="EMBEDDING_MODEL")
+    embedding_model: str = Field(default="gemini-embedding-001", env="EMBEDDING_MODEL")
+
+    # Google Cloud Model Armor (Input Guardrails)
+    model_armor_enabled: bool = Field(default=False, env="MODEL_ARMOR_ENABLED")
+    model_armor_location: str = Field(default="us-central1", env="MODEL_ARMOR_LOCATION")
+    model_armor_template_id: str = Field(default="", env="MODEL_ARMOR_TEMPLATE_ID")
+    model_armor_fail_open: bool = Field(default=False, env="MODEL_ARMOR_FAIL_OPEN")
 
     # LangSmith / Tracing (Optional)
     langchain_tracing_v2: bool = Field(default=False, env="LANGCHAIN_TRACING_V2")
@@ -93,9 +105,9 @@ class Settings(BaseSettings):
             v = v.replace("postgresql://", "postgresql+asyncpg://", 1)
         return v
 
-    @field_validator("langchain_tracing_v2", mode="before")
+    @field_validator("langchain_tracing_v2", "model_armor_enabled", "model_armor_fail_open", "allow_local_connect", mode="before")
     @classmethod
-    def parse_tracing_flag(cls, v):
+    def parse_bool_flag(cls, v):
         if isinstance(v, str):
             return v.strip().lower() in ("true", "1", "t", "yes", "on")
         return bool(v)

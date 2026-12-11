@@ -26,12 +26,11 @@ async def run_sql_analyst(
     instruction: str,
     context_findings: str = "",
     user_id: str = "",
-    api_key: str = "",
     include_shared: bool = True,
 ) -> AgentFinding:
     """Execute SQL analysis for a given instruction."""
     logger.info("sql_analyst_start", task_id=task_id, instruction=instruction)
-    llm = get_llm(temperature=0.0, user_id=user_id, node_name="sql_analyst", api_key=api_key)
+    llm = get_llm(temperature=0.0, user_id=user_id, node_name="sql_analyst")
     tools = create_sql_tools(user_id=user_id, include_shared=include_shared) + [calculator]
     
     agent = create_react_agent(

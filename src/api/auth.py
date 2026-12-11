@@ -79,6 +79,16 @@ async def get_current_user(
     return verify_token(credentials.credentials)
 
 
+def assert_user_access(requested_user_id: str, current_user: str) -> str:
+    """Ensure the requested user_id matches the authenticated JWT subject."""
+    if requested_user_id and requested_user_id != current_user:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: user_id does not match authenticated user.",
+        )
+    return current_user
+
+
 def verify_ws_token(token: str) -> str:
     """Verify token for WebSocket connections (passed as query param)."""
     try:

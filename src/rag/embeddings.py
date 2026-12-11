@@ -10,6 +10,7 @@ from google import genai
 from google.genai.errors import ClientError
 
 from src.config.settings import settings
+from src.config.vertex import get_vertex_client, normalize_vertex_model
 
 logger = structlog.get_logger(__name__)
 
@@ -35,18 +36,18 @@ class GeminiEmbedder:
     """
 
     def __init__(self):
-        self._clients: dict[str, genai.Client] = {}
+        self._client: genai.Client | None = None
         self._redis: redis.Redis | None = None
         self._last_request_time: float = 0
 
-    def get_client(self, api_key: str | None = None) -> genai.Client:
-        key = (api_key or settings.gemini_api_key).strip()
-        if not key:
-            raise ValueError("Google Gemini API key is required for embeddings.")
-        if key not in self._clients:
-            self._clients[key] = genai.Client(api_key=key)
-            logger.info("gemini_embedder_initialized", model=settings.embedding_model)
-        return self._clients[key]
+    def get_client(self) -> genai.Client:
+        if self._client is None:
+            self._client = get_vertex_client()
+            logger.info(
+                "vertex_embedder_initialized",
+                model=normalize_vertex_model(settings.embedding_model),
+            )
+        return self._client
 
     @property
     def client(self) -> genai.Client:
@@ -96,18 +97,18 @@ class GeminiEmbedder:
             reason=str(retry_state.outcome.exception() if retry_state.outcome else "retrying"),
         ),
     )
-    def _embed_batch_api(self, texts: list[str], api_key: str | None = None) -> list[list[float]]:
+    def _embed_batch_api(self, texts: list[str]) -> list[list[float]]:
         """Call Gemini API for a batch (adaptive size up to 50)."""
         self._rate_limit()
-        client = self.get_client(api_key)
+        client = self.get_client()
         result = client.models.embed_content(
-            model=settings.embedding_model,
+            model=normalize_vertex_model(settings.embedding_model),
             contents=texts,
             config={"output_dimensionality": EMBEDDING_DIM},
         )
         return [e.values for e in result.embeddings]
 
-    def embed(self, texts: list[str], api_key: str | None = None) -> list[list[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         """
         Generate embeddings with Redis cache and adaptive parallel API calls.
         - Checks cache first for each text
@@ -148,7 +149,7 @@ class GeminiEmbedder:
 
             def _process_batch(batch):
                 batch_texts = [text for _, text in batch]
-                embeddings = self._embed_batch_api(batch_texts, api_key=api_key)
+                embeddings = self._embed_batch_api(batch_texts)
                 return list(zip(batch, embeddings))
 
             with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as executor:
@@ -167,7 +168,7 @@ class GeminiEmbedder:
 
         return results  # type: ignore
 
-    def embed_streaming(self, texts: list[str], batch_size: int = 100, api_key: str | None = None):
+    def embed_streaming(self, texts: list[str], batch_size: int = 100):
         """
         Generator that yields (batch_indices, batch_embeddings) as each batch completes.
 
@@ -220,7 +221,7 @@ class GeminiEmbedder:
 
             def _process_batch(batch):
                 batch_texts = [text for _, text in batch]
-                embeddings = self._embed_batch_api(batch_texts, api_key=api_key)
+                embeddings = self._embed_batch_api(batch_texts)
                 # Cache results
                 for (_, text), emb in zip(batch, embeddings):
                     self._set_cached(text, emb)
@@ -239,9 +240,9 @@ class GeminiEmbedder:
                         batch_indices = [idx for idx, _ in batch]
                         yield batch_indices, [[0.0] * EMBEDDING_DIM] * len(batch)
 
-    def embed_query(self, query: str, api_key: str | None = None) -> list[float]:
+    def embed_query(self, query: str) -> list[float]:
         """Generate embedding for a single query (cached)."""
-        return self.embed([query], api_key=api_key)[0]
+        return self.embed([query])[0]
 
 
 # Singleton

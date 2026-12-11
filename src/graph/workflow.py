@@ -28,7 +28,6 @@ logger = structlog.get_logger(__name__)
 
 def build_graph(
     user_id: str = "",
-    api_key: str = "",
     include_shared: bool = True,
 ):
     """Build the compiled Multi-Agent LangGraph workflow."""
@@ -36,7 +35,7 @@ def build_graph(
     async def router_node(state: MultiAgentState) -> dict:
         """Smart Router analyzes intent and creates the ExecutionPlan."""
         logger.info("multi_agent_router_node_start", user_id=user_id)
-        plan = await plan_execution(state.messages, user_id=user_id, api_key=api_key)
+        plan = await plan_execution(state.messages, user_id=user_id)
         
         trace = list(state.reasoning_trace)
         trace.append(f"🎯 Smart Router: Plan generated ({'Complex Multi-Agent' if plan.is_complex else 'Single Agent: ' + (plan.subtasks[0].agent if plan.subtasks else 'direct')})")
@@ -62,7 +61,6 @@ def build_graph(
                 instruction=task.instruction,
                 context_findings=context,
                 user_id=user_id,
-                api_key=api_key,
                 include_shared=include_shared,
             )
         elif task.agent == "document_expert":
@@ -71,7 +69,6 @@ def build_graph(
                 instruction=task.instruction,
                 context_findings=context,
                 user_id=user_id,
-                api_key=api_key,
                 include_shared=include_shared,
             )
         elif task.agent == "web_researcher":
@@ -80,11 +77,10 @@ def build_graph(
                 instruction=task.instruction,
                 context_findings=context,
                 user_id=user_id,
-                api_key=api_key,
             )
         else:
             # Direct / calculation node
-            llm = get_llm(temperature=0.2, user_id=user_id, node_name="direct_assistant", api_key=api_key)
+            llm = get_llm(temperature=0.2, user_id=user_id, node_name="direct_assistant")
             resp = await llm.ainvoke([HumanMessage(content=task.instruction)])
             return AgentFinding(
                 task_id=task.task_id,
@@ -200,7 +196,7 @@ def build_graph(
             return {"final_answer": state.final_answer}
 
         logger.info("multi_agent_synthesizer_start", num_findings=len(state.findings))
-        final_answer = await synthesize_response(state, user_id=user_id, api_key=api_key)
+        final_answer = await synthesize_response(state, user_id=user_id)
         
         trace = list(state.reasoning_trace)
         trace.append("✨ Response Synthesizer: Synthesized and formatted final answer with citations")

@@ -1,6 +1,6 @@
 # 🤖 GenAI Multi-Agent Chatbot
 
-A production-ready AI chatbot powered by **Google Gemini** and **LangGraph**, featuring a ReAct agent with SQL querying, document Q&A (RAG), and real-time WebSocket communication.
+A production-ready multi-agent AI platform powered by **Google Cloud Vertex AI (Gemini)**, **Google Cloud Model Armor**, **LangGraph**, **FastAPI**, and **MCP (Model Context Protocol)**—featuring deterministic multi-agent routing, PostgreSQL SQL querying, hybrid parent-child RAG over Qdrant, live MCP web search, and full JWT + session ownership security.
 
 ## Architecture
 
@@ -9,70 +9,96 @@ graph TB
     subgraph Frontend["🖥️ Streamlit Frontend"]
         UI[Chat UI]
         Auth[Google OAuth Login]
-        Upload[File Upload]
+        Upload[Document & CSV Upload]
     end
 
-    subgraph Backend["⚙️ FastAPI Backend"]
-        WS[WebSocket Handler]
-        REST[REST API]
-        AuthService[JWT + Google Auth]
+    subgraph Backend["⚙️ FastAPI Backend & Security Gate"]
+        REST[REST + SSE /chat/stream]
+        WS[WebSocket /ws]
+        AuthService[JWT + Session Ownership Guard]
         Limiter[Daily Message Limiter]
+        Armor[🛡️ Google Cloud Model Armor<br/>Pre-Workflow Input Guardrail]
     end
 
-    subgraph Agent["🧠 LangGraph ReAct Agent"]
-        AgentLoop[Agent Loop<br/>Reason → Act → Observe]
-        SQL_Tool[🗄️ run_sql_query]
-        RAG_Tool[📖 search_documents]
-        Calc_Tool[🧮 calculator]
+    subgraph MultiAgent["🧠 LangGraph Multi-Agent Workflow"]
+        Router[🎯 Smart Router<br/>ExecutionPlan + Pronoun Rewriting]
+        Complex[⚡ Complex Orchestrator<br/>Parallel Fan-Out & Sequential Chaining]
+        SQL[📊 SQL Analyst Agent]
+        Doc[📄 Document Expert Agent]
+        Web[🌐 Web Researcher Agent]
+        Direct[💬 Direct Assistant]
+        Synth[✨ Response Synthesizer]
     end
 
-    subgraph Storage["💾 Data Layer"]
-        PG[(PostgreSQL<br/>Users, Chat History<br/>CSV Tables, Usage)]
-        QD[(Qdrant<br/>Document Vectors)]
-        RD[(Redis<br/>Answer Cache)]
+    subgraph MCP["🔌 MCP Server (:8001)"]
+        MCP_Srv[FastMCP Server<br/>streamable-http]
+    end
+
+    subgraph Storage["💾 Data & Cache Layer"]
+        PG[(PostgreSQL<br/>Users, Sessions, Parent Chunks, CSV Tables)]
+        QD[(Qdrant<br/>Hybrid Vector + Keyword Store)]
+        RD[(Redis<br/>Answer & Embedding Cache)]
     end
 
     subgraph Ingestion["📄 Document Ingestion"]
         CSV_Path[CSV → PostgreSQL Table]
-        RAG_Path[TXT/DOCX/MD → Semantic Chunking → Qdrant]
+        RAG_Path[PDF/DOCX/TXT/MD → Structure/Semantic Chunking → Qdrant + PG Parents]
     end
 
-    subgraph External["☁️ External Services"]
-        Gemini[Google Gemini API<br/>LLM + Embeddings]
+    subgraph GCP_External["☁️ Google Cloud & External Services"]
+        Vertex[Google Cloud Vertex AI<br/>Gemini LLM + gemini-embedding-001]
+        ModelArmorAPI[Google Cloud Model Armor<br/>sanitize_user_prompt]
         Google[Google OAuth 2.0]
-        LangSmith[LangSmith<br/>Tracing & Observability]
+        LangSmith[LangSmith Tracing]
     end
 
-    UI <-->|REST + SSE| REST
-    Auth -->|OAuth Flow| AuthService
-    Upload -->|HTTP POST| REST
-
-    REST --> Limiter
-    Limiter --> AgentLoop
+    UI <-->|Bearer JWT + SSE| REST
+    Auth -->|OAuth ID Token| AuthService
+    Upload -->|Bearer JWT + POST /upload| REST
     AuthService --> Google
 
-    AgentLoop --> SQL_Tool
-    AgentLoop --> RAG_Tool
-    AgentLoop --> Calc_Tool
+    REST --> Limiter
+    WS --> Limiter
+    Limiter --> Armor
+    Armor <-->|Prompt Screening| ModelArmorAPI
 
-    SQL_Tool --> PG
-    RAG_Tool --> QD
-    AgentLoop --> Gemini
-    AgentLoop --> LangSmith
+    Armor -->|Safe Prompts Only| RD
+    RD -->|Cache Miss| Router
 
-    REST --> CSV_Path
-    REST --> RAG_Path
-    CSV_Path --> PG
-    RAG_Path --> Gemini
+    Router -->|Single Agent| SQL
+    Router -->|Single Agent| Doc
+    Router -->|Single Agent| Web
+    Router -->|Single Agent| Direct
+    Router -->|Multi-Task| Complex
+    Complex --> SQL
+    Complex --> Doc
+    Complex --> Web
+
+    SQL --> PG
+    Doc --> QD
+    Doc --> PG
+    Web --> MCP_Srv
+
+    SQL --> Synth
+    Doc --> Synth
+    Web --> Synth
+    Direct --> Synth
+    Complex --> Synth
+
+    Router & SQL & Doc & Web & Synth --> Vertex
+    Router & Synth -.-> LangSmith
+
+    REST --> CSV_Path --> PG
+    REST --> RAG_Path --> Vertex
     RAG_Path --> QD
-
-    WS --> RD
+    RAG_Path --> PG
 
     style Frontend fill:#e1f5fe
     style Backend fill:#f3e5f5
-    style Agent fill:#fff3e0
+    style MultiAgent fill:#fff3e0
+    style MCP fill:#ede7f6
     style Storage fill:#e8f5e9
-    style External fill:#fce4ec
+    style GCP_External fill:#fce4ec
 ```
 
 ## Features
@@ -83,28 +109,34 @@ graph TB
 sequenceDiagram
     participant U as User
     participant FE as Streamlit
-    participant BE as FastAPI
-    participant AG as ReAct Agent
-    participant LLM as Gemini LLM
-    participant DB as PostgreSQL
-    participant VDB as Qdrant
+    participant BE as FastAPI + JWT Auth
+    participant MA as Google Cloud Model Armor
+    participant RD as Redis Cache
+    participant LG as LangGraph (Router → Specialists → Synthesizer)
+    participant VTX as Vertex AI Gemini
+    participant DB as PostgreSQL / Qdrant / MCP
 
-    U->>FE: "What's the cheapest VM with 4 cores?"
-    FE->>BE: REST POST /chat/stream
-    BE->>AG: Invoke agent
-    AG->>LLM: Think (what tool to use?)
-    LLM-->>AG: Call get_data_schema()
-    AG->>DB: Get table schema
-    DB-->>AG: columns, types, sample
-    AG->>LLM: Think (now write SQL)
-    LLM-->>AG: Call run_sql_query(SELECT...)
-    AG->>DB: Execute SQL
-    DB-->>AG: Results (rows)
-    AG->>LLM: Think (I have the answer)
-    LLM-->>AG: Final answer
-    AG-->>BE: Response
-    BE-->>FE: SSE Stream (Tokens & Status)
-    FE-->>U: "The Standard_B2ms at $0.09/hr..."
+    U->>FE: Ask question
+    FE->>BE: POST /chat/stream (Authorization: Bearer JWT)
+    BE->>BE: Verify JWT, user_id & session_id ownership
+    BE->>MA: sanitize_user_prompt(raw user input)
+    alt Blocked (Jailbreak / Injection / Unsafe)
+        MA-->>BE: MATCH_FOUND
+        BE-->>FE: Immediate guardrail block (never reaches cache or agents)
+    else Allowed
+        MA-->>BE: NO_MATCH_FOUND
+        BE->>RD: Check Answer Cache
+        alt Cache Miss
+            BE->>LG: Invoke MultiAgentState
+            LG->>VTX: Smart Router builds ExecutionPlan
+            LG->>DB: Run SQL Analyst / Document Expert / MCP Web Search (parallel or chained)
+            DB-->>LG: Grounded rows, parent chunks & web results
+            LG->>VTX: Response Synthesizer formats final answer + citations
+            LG-->>BE: Final Answer + Reasoning Trace
+            BE->>RD: Cache answer & persist to PostgreSQL
+        end
+        BE-->>FE: SSE Stream (Status updates + Final Answer)
+    end
 ```
 
 ### Document Ingestion Flow
@@ -113,189 +145,169 @@ sequenceDiagram
 flowchart LR
     subgraph Upload
         CSV[📊 CSV File]
-        TXT[📄 TXT/DOCX/MD]
+        TXT[📄 PDF / DOCX / TXT / MD]
     end
 
     subgraph Processing
         Parse[Parse & Detect Type]
         SQL_Load[Load to PostgreSQL]
-        Chunk[Semantic Chunking]
-        Embed[Gemini Embedding]
+        Chunk[Structure-Aware / Semantic / Hierarchical Chunking]
+        Embed[Vertex AI gemini-embedding-001]
     end
 
     subgraph Storage
-        PG[(PostgreSQL Table)]
-        QD[(Qdrant Collection)]
+        PG[(PostgreSQL Tables & Parent Chunks)]
+        QD[(Qdrant Child Vectors)]
     end
 
     CSV --> Parse --> SQL_Load --> PG
     TXT --> Parse --> Chunk --> Embed --> QD
+    Chunk --> PG
 ```
 
-- **ReAct Agent** — Iterative reasoning + acting loop using LangGraph
-- **SQL Querying** — Upload CSVs, auto-loaded into PostgreSQL, queryable via natural language
-- **RAG (Document Q&A)** — Upload TXT/DOCX/MD/PDF files, hierarchical/semantic chunking, structure-aware extraction, vector search via Qdrant
-- **Semantic Chunking** — Adaptive threshold based on content type (technical vs prose)
-- **Incremental Embedding** — Re-uploads only re-embed changed chunks (cost optimization)
-- **Ultra-Low Latency Streaming** — Server-Sent Events (SSE) capture LangGraph `on_chat_model_stream` events for real-time true token streaming with ~1s TTFB
-- **High-Concurrency Background Processing** — CPU-bound chunking and I/O-bound Qdrant/PostgreSQL operations are fully offloaded to thread pools
-- **Google OAuth** — Secure authentication, no passwords stored
-- **Daily Message Limits** — Per-user rate limiting for cost control
-- **Early Answer Caching** — Fast-path Redis cache lookups skip agent initialization and history loading entirely
-- **LangSmith Tracing** — Full observability with per-user metadata tagging
-- **Usage Tracking** — Token usage and costs logged to PostgreSQL
+- **Google Cloud Model Armor Guardrails** — Pre-workflow prompt sanitization (`sanitize_user_prompt`) using regional Model Armor templates (`jail-break-temp`) before cache lookup and LangGraph execution with fail-closed enforcement
+- **Multi-Agent Orchestration (LangGraph)** — Smart Router decomposes queries into `ExecutionPlan` subtasks across SQL Analyst, Document Expert, Web Researcher, and Direct Assistant with parallel (`asyncio.gather`) and sequential chaining
+- **Google Cloud Vertex AI** — Unified `google-genai` & `langchain-google-genai` integration supporting GCP ADC, Workload Identity / GCE VM metadata, Service Account JSON, or Express Mode
+- **Python MCP Server** — Standalone `FastMCP` server (`streamable-http` on port `8001`) providing live web search and webpage fetching tools
+- **SQL Querying** — Upload CSVs, auto-loaded into PostgreSQL with type inference and read-only schema-grounded SQL generation
+- **Hybrid Parent-Child RAG** — Structure-aware PDF/DOCX extraction (PyMuPDF), semantic/hierarchical chunking, hybrid Qdrant vector + keyword search, and PostgreSQL parent-chunk expansion
+- **Incremental Embedding** — Re-uploads only re-embed chunks whose SHA-256 hash changed, backed by a 7-day Redis embedding cache
+- **Full Auth & Ownership Enforcement** — Google OAuth 2.0 + HS256 JWT required on all REST and WebSocket endpoints (`401`/`403`/`404` checks for `user_id` and `session_id` ownership)
+- **Automated Testing & RAGAS Evaluation** — `pytest` suite covering auth, Model Armor, and SSE/REST flows plus a `RAGAS` evaluation harness (`eval/run_eval.py`) wired into GitHub Actions CI/CD
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|-----------|
-| LLM | Google Gemini (via OpenAI-compatible API) |
-| Agent Framework | LangGraph (ReAct pattern) |
-| Backend | FastAPI + SSE |
+| LLM & Embeddings | Google Cloud Vertex AI (`gemini` + `gemini-embedding-001`) |
+| Input Guardrails | Google Cloud Model Armor (`google-cloud-modelarmor`) |
+| Agent Framework | LangGraph (`StateGraph` + ReAct specialists) |
+| Tool Protocol | MCP (`FastMCP` Python Server, `streamable-http`) |
+| Backend | FastAPI + SSE + WebSockets |
 | Frontend | Streamlit |
-| Relational DB | PostgreSQL (user data, CSV tables, chat history) |
-| Vector DB | Qdrant (document embeddings) |
+| Relational DB | PostgreSQL (users, sessions, parent chunks, CSV tables) |
+| Vector DB | Qdrant (hybrid vector + keyword collections per user) |
 | Cache | Redis (answer cache, embedding cache) |
-| Auth | Google OAuth 2.0 + JWT |
-| Embedding | Gemini Embedding 001 |
-| Observability | LangSmith |
+| Auth | Google OAuth 2.0 + HS256 JWT |
+| Evaluation & CI/CD | `pytest`, `RAGAS`, GitHub Actions, Docker |
+| Observability | LangSmith + `structlog` |
 
 ## Project Structure
 
 ```
 ├── run_api.py                 # Backend entry point
 ├── run_frontend.py            # Frontend entry point
-├── setup_env.bat              # Windows setup script
+├── run_mcp_server.py          # Python MCP web search server (:8001)
 ├── requirements.txt           # Python dependencies
 ├── .env.example               # Environment template
-├── docker-compose.yml         # Docker services (Postgres, Qdrant, Redis)
-├── Dockerfile                 # App container
+├── docker-compose.yml         # Docker services (Postgres, Qdrant, Redis, MCP, API, UI)
+├── Dockerfile                 # Multi-stage app container
 │
 ├── src/
 │   ├── api/
 │   │   ├── app.py             # FastAPI app factory
-│   │   ├── auth.py            # JWT + Google OAuth verification
-│   │   ├── routes.py          # REST endpoints + Google login page
+│   │   ├── auth.py            # JWT + Google OAuth + ownership checks
+│   │   ├── routes.py          # Protected REST/SSE/WS endpoints + Model Armor gate
 │   │   ├── schemas.py         # Pydantic request/response models
 │   │   └── websocket_handler.py  # WebSocket chat handler
 │   │
 │   ├── config/
-│   │   └── settings.py        # Centralized app settings (from .env)
+│   │   ├── settings.py        # Centralized Pydantic settings
+│   │   ├── vertex.py          # Vertex AI credentials & client helpers
+│   │   └── model_armor.py     # Google Cloud Model Armor guardrail client
 │   │
 │   ├── database/
 │   │   ├── engine.py          # SQLAlchemy async engine + init_db
-│   │   ├── models.py          # ORM models (User, ChatMessage, etc.)
-│   │   ├── repository.py      # Data access layer (CRUD)
+│   │   ├── models.py          # ORM models (User, ChatSession, ChatMessage, ParentChunk, etc.)
+│   │   ├── repository.py      # Data access layer (CRUD + session ownership checks)
 │   │   └── csv_tables.py      # Dynamic CSV → PostgreSQL table loader
 │   │
 │   ├── frontend/
-│   │   └── app.py             # Streamlit UI (login, chat, file upload)
+│   │   └── app.py             # Streamlit UI (Google login, chat, upload, Bearer auth)
 │   │
 │   ├── graph/
-│   │   ├── workflow.py         # LangGraph ReAct agent builder
-│   │   ├── tools_registry.py  # All agent tools (SQL, RAG, calculator)
-│   │   ├── llm.py             # Gemini LLM wrapper with usage tracking
+│   │   ├── workflow.py        # Multi-agent LangGraph StateGraph orchestrator
+│   │   ├── router.py          # Smart Router & ExecutionPlan generator
+│   │   ├── sql_agent.py       # SQL Analyst specialist agent
+│   │   ├── doc_agent.py       # Document Expert RAG specialist agent
+│   │   ├── web_agent.py       # Web Researcher MCP specialist agent
+│   │   ├── synthesizer.py     # Response Synthesizer agent
+│   │   ├── tools_registry.py  # SQL, RAG & calculator tools
+│   │   ├── llm.py             # Vertex AI Gemini LLM wrapper
 │   │   ├── usage_tracker.py   # Token/cost tracking callbacks
-│   │   ├── answer_cache.py    # Redis answer caching
-│   │   └── state.py           # Graph state definitions
+│   │   ├── answer_cache.py    # Redis answer cache with version invalidation
+│   │   └── state.py           # Graph state & plan schemas
+│   │
+│   ├── mcp/
+│   │   ├── web_search_server.py  # FastMCP Python server
+│   │   └── client.py             # LangChain MCP client bridge
 │   │
 │   └── rag/
-│       ├── chunker.py         # Semantic chunking + text extraction
-│       ├── embeddings.py      # Gemini embedding wrapper
-│       ├── vectorstore.py     # Qdrant operations (store, query, delete)
+│       ├── chunker.py         # Structure-aware, semantic & hierarchical chunking
+│       ├── embeddings.py      # Vertex AI embedding client + Redis cache
+│       ├── vectorstore.py     # Qdrant hybrid search + parent-child retrieval
 │       └── metadata.py        # Document summary generation
+│
+├── tests/
+│   └── test_api.py            # Pytest auth, Model Armor & chat flow suite
+│
+└── eval/
+    ├── seed_eval_data.py      # Seed Postgres + Qdrant eval fixtures
+    ├── run_eval.py            # Retrieval, RAGAS & security evaluation runner
+    └── gold_dataset.json      # Gold evaluation queries
 ```
 
 ## Prerequisites
 
 - **Python 3.11+**
-- **PostgreSQL 14+** (running locally or via Docker)
-- **Qdrant** (running locally or via Docker)
-- **Redis** (running locally or via Docker)
-- **Docker & Docker Compose** (Recommended for 1-command startup)
-- **Google OAuth Client ID** ([Setup here](https://console.cloud.google.com/apis/credentials))
-- **Google Gemini API Key** (Free from [Google AI Studio](https://aistudio.google.com/apikey))
-- **LangSmith API Key** (Optional, for observability from [LangSmith](https://smith.langchain.com))
+- **Docker & Docker Compose** (for PostgreSQL, Redis, Qdrant, or full stack)
+- **Google Cloud Project** with **Vertex AI API** (`aiplatform.googleapis.com`) and **Model Armor API** (`modelarmor.googleapis.com`) enabled
+- **GCP Authentication**: Local `gcloud auth application-default login`, GCP VM attached Service Account (`roles/aiplatform.user` + `roles/modelarmor.user`), or `GOOGLE_SERVICE_ACCOUNT_JSON`
+- **Google OAuth Client ID** ([Google Cloud Console](https://console.cloud.google.com/apis/credentials))
+- **LangSmith API Key** *(optional, for tracing)*
 
 ---
 
-## ⚡ Quickstart (1-Command Docker Setup)
+## ⚡ Quickstart
 
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/your-username/genai-multi-agent-chat.git
-cd genai-multi-agent-chat
-```
-
-### 2. Configure environment
+### 1. Configure environment
 
 ```bash
 cp .env.example .env    # Linux/Mac
 copy .env.example .env  # Windows
 ```
 
-Edit `.env` with your settings:
-- `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` — from [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
-- `JWT_SECRET` — any random 32+ character string
-- `LANGCHAIN_API_KEY` — (optional) for LangSmith tracing
+Fill in `.env`:
+- `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` (`us-central1`)
+- `MODEL_ARMOR_ENABLED=true`, `MODEL_ARMOR_LOCATION=us-central1`, `MODEL_ARMOR_TEMPLATE_ID=jail-break-temp`
+- `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET`
+- `JWT_SECRET` (random 32+ character string)
 
-> [!NOTE]
-> `GEMINI_API_KEY` is **NOT** required in `.env`. Users enter their own free Google AI Studio keys in the UI (Bring Your Own Key), which are encrypted with AES-128 at rest.
-
-### 3. Start everything with Docker
+### 2. Local Development (Infra in Docker + Python Locally)
 
 ```bash
-docker compose up --build -d
+docker compose up -d postgres redis
+pip install -r requirements.txt
+
+python run_mcp_server.py   # Terminal 1 (:8001)
+python run_api.py          # Terminal 2 (:8000)
+python run_frontend.py     # Terminal 3 (:8501)
 ```
 
-This launches all 6 containers:
-- **Streamlit Frontend**: [http://localhost:8501](http://localhost:8501)
-- **FastAPI Backend**: [http://localhost:8000](http://localhost:8000) (Docs: `/docs`)
-- **MCP Search Server**: [http://localhost:8001/mcp](http://localhost:8001/mcp)
-- **PostgreSQL**: `localhost:5432`
-- **Redis Cache**: `localhost:6379`
-- **Qdrant Vector DB**: [http://localhost:6333/dashboard](http://localhost:6333/dashboard)
+### 3. Run Tests & Evaluation
 
----
-
-## 🔑 Google OAuth Setup (2 Minutes)
-
-1. Go to [Google Cloud Console Credentials](https://console.cloud.google.com/apis/credentials).
-2. Click **Create Credentials** $\rightarrow$ **OAuth client ID** $\rightarrow$ Application type: **Web application**.
-3. Under **Authorized redirect URIs**, add:
-   ```text
-   http://localhost:8000/auth/google/callback
-   ```
-4. Copy **Client ID** and **Client Secret** into your `.env` file.
-
----
-
-## ☁️ Cloud Deployment Options
-
-### Option A: Single VPS / Cloud Server (Render / Railway / DigitalOcean / AWS EC2)
-1. Push your code to GitHub.
-2. On your cloud server, clone the repo and create `.env`.
-3. Update Google OAuth redirect URI with your server's domain/IP: `https://your-domain.com/auth/google/callback`.
-4. Run `docker compose up --build -d`.
-
-### Option B: Streamlit Community Cloud (Frontend) + Managed Backend
-1. Deploy Backend and DBs (Postgres, Redis, Qdrant) on [Railway](https://railway.app) or [Render](https://render.com).
-2. On [Streamlit Community Cloud](https://share.streamlit.io), connect your GitHub repo and select `src/frontend/app.py`.
-3. Add the Streamlit Secret in Settings:
-   ```toml
-   API_BASE_URL = "https://your-backend.railway.app"
-   API_BROWSER_URL = "https://your-backend.railway.app"
-   ```
+```bash
+pytest tests/ -v
+python -m eval.run_eval --user_id eval_test_user
+```
 
 ## Key Design Decisions
 
-- **Qdrant over pgvector** — Dedicated vector DB for clean multi-tenant isolation (one collection per user) and separation from transactional workload
-- **Semantic chunking over fixed-size** — Adaptive embedding-based boundaries produce topically coherent chunks for better retrieval
-- **ReAct agent over multi-node graph** — Simpler architecture where one LLM decides tool order dynamically vs hardcoded routing logic
-- **CSV → SQL path** — Structured data goes to PostgreSQL for exact queries, not into RAG where embeddings lose numeric precision
-- **Asynchronous I/O & Thread Pooling** — Heavy file uploads and database writes are aggressively offloaded and pipelined via `asyncio.to_thread` and `ThreadPoolExecutor` to prevent FastAPI event loop blocking
-- **Per-user daily limits** — Cost protection for deployed portfolio project
+- **Model Armor before Cache & Graph** — Screening only raw user input before Redis cache and LangGraph prevents jailbreak cache poisoning, avoids wasted LLM calls, and avoids false positives from system prompts or retrieved documents.
+- **Router + Specialist Agents** — Decomposing plans into focused specialists allows parallel fan-out, sequential chaining, and clean separation between SQL precision and unstructured RAG.
+- **Parent-Child + Hybrid Qdrant RAG** — Small child chunks improve vector/BM25 precision while PostgreSQL parent chunks preserve full section context.
+- **CSV → SQL path** — Structured data goes to PostgreSQL for exact read-only SQL queries rather than lossy vector similarity.
+- **Full JWT + Session Ownership Auth** — Every user endpoint validates Bearer JWT identity (`401`), `user_id` match (`403`), and `session_id` ownership (`404`).
 
 ## License
 

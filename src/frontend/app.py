@@ -135,15 +135,10 @@ def init_state():
         "sessions_cache": [],
         "sessions_last_fetch": 0.0,
         "docs_fetched": False,
-        "has_api_key": False,
-        "masked_api_key": "",
         "is_super_admin": False,
         "include_shared": True,
         "storage_used_mb": 0.0,
         "storage_quota_mb": 0,
-        "langsmith_enabled": False,
-        "langsmith_api_key": "",
-        "langsmith_project": "genai_chat_project",
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -152,59 +147,20 @@ def init_state():
 
 # ─── Backend Calls ───────────────────────────────────────────────────────────
 
-def fetch_api_key_status() -> tuple[bool, str]:
-    """Fetch user's API key status from backend."""
-    try:
-        resp = requests.get(f"{API_BASE}/user/{st.session_state.user_id}/api-key", timeout=4)
-        if resp.status_code == 200:
-            data = resp.json()
-            st.session_state.has_api_key = data.get("has_api_key", False)
-            st.session_state.masked_api_key = data.get("masked_key", "")
-            return st.session_state.has_api_key, st.session_state.masked_api_key
-    except Exception:
-        pass
-    return st.session_state.get("has_api_key", False), st.session_state.get("masked_api_key", "")
-
-
-def save_api_key(api_key: str) -> tuple[bool, str]:
-    """Validate with Google AI Studio and securely save user's API key."""
-    try:
-        resp = requests.post(
-            f"{API_BASE}/user/{st.session_state.user_id}/api-key",
-            json={"api_key": api_key.strip()},
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            st.session_state.has_api_key = True
-            st.session_state.masked_api_key = data.get("masked_key", "")
-            return True, "API Key successfully validated & saved!"
-        try:
-            err = resp.json().get("detail", "Failed to save key")
-        except Exception:
-            err = resp.text or f"Status {resp.status_code}"
-        return False, err
-    except Exception as e:
-        return False, f"Connection error: {e}"
-
-
-def delete_api_key() -> bool:
-    """Delete user's stored API key."""
-    try:
-        resp = requests.delete(f"{API_BASE}/user/{st.session_state.user_id}/api-key", timeout=4)
-        if resp.status_code == 200:
-            st.session_state.has_api_key = False
-            st.session_state.masked_api_key = ""
-            return True
-    except Exception:
-        pass
-    return False
+def _auth_headers() -> dict[str, str]:
+    """Build Authorization header with the user's JWT token."""
+    token = st.session_state.get("token", "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def refresh_documents():
     """Fetch user's documents, shared documents, and storage quota."""
     try:
-        resp = requests.get(f"{API_BASE}/documents/{st.session_state.user_id}", timeout=4)
+        resp = requests.get(
+            f"{API_BASE}/documents/{st.session_state.user_id}",
+            headers=_auth_headers(),
+            timeout=4,
+        )
         if resp.status_code == 200:
             data = resp.json()
             st.session_state.uploaded_docs = data.get("documents", [])
@@ -222,7 +178,11 @@ def fetch_sessions(force: bool = False) -> list:
     now = time.time()
     if force or (now - st.session_state.sessions_last_fetch > 10):
         try:
-            resp = requests.get(f"{API_BASE}/sessions/{st.session_state.user_id}", timeout=4)
+            resp = requests.get(
+                f"{API_BASE}/sessions/{st.session_state.user_id}",
+                headers=_auth_headers(),
+                timeout=4,
+            )
             if resp.status_code == 200:
                 st.session_state.sessions_cache = resp.json().get("sessions", [])
                 st.session_state.sessions_last_fetch = now
@@ -236,6 +196,7 @@ def load_session_history(session_id: str):
     try:
         resp = requests.get(
             f"{API_BASE}/sessions/{st.session_state.user_id}/{session_id}/history",
+            headers=_auth_headers(),
             timeout=4,
         )
         if resp.status_code == 200:
@@ -258,18 +219,19 @@ def stream_chat(message: str, status_placeholder):
     try:
         resp = requests.post(
             f"{API_BASE}/chat/stream",
+            headers=_auth_headers(),
             json={
                 "user_id": st.session_state.user_id,
                 "message": message,
                 "session_id": st.session_state.current_session_id,
                 "include_shared": st.session_state.get("include_shared", True),
-                "langsmith_tracing": st.session_state.get("langsmith_enabled", False),
-                "langsmith_api_key": st.session_state.get("langsmith_api_key", ""),
-                "langsmith_project": st.session_state.get("langsmith_project", "genai_chat_project"),
             },
             stream=True,
             timeout=300,
         )
+        if resp.status_code == 401:
+            result["answer"] = "### 🔐 Session Expired\n\nYour login session expired. Please log out and sign in again with Google."
+            return result
         resp.raise_for_status()
 
         for raw_line in resp.iter_lines(decode_unicode=True):
@@ -347,8 +309,6 @@ def authenticate_with_backend(id_token: str) -> bool:
             st.session_state.display_name = data["display_name"]
             st.session_state.avatar_url = data.get("avatar_url", "")
             st.session_state.token = data["token"]
-            st.session_state.has_api_key = data.get("has_api_key", False)
-            st.session_state.masked_api_key = data.get("masked_key", "")
             st.session_state.is_super_admin = data.get("is_super_admin", False)
             st.session_state.authenticated = True
             st.session_state.messages = []
@@ -389,7 +349,6 @@ def authenticate_direct_user(user_identifier: str) -> bool:
             st.session_state.authenticated = True
             st.session_state.messages = []
             st.session_state.current_session_id = None
-            fetch_api_key_status()
             refresh_documents()
             return True
         else:
@@ -450,7 +409,7 @@ def login_page():
             type="primary",
         )
         st.markdown("<br>", unsafe_allow_html=True)
-        st.caption("⚡ *Each user has isolated, encrypted storage and private API key management (BYOK).*")
+        st.caption("⚡ *Each user has isolated, private document and session storage.*")
 
 
 # ─── Sidebar ─────────────────────────────────────────────────────────────────
@@ -468,91 +427,8 @@ def render_sidebar():
         badges_html = '<div style="margin-bottom: 12px;">'
         if st.session_state.get("is_super_admin", False):
             badges_html += '<span class="badge-pill badge-admin">👑 Super Admin</span>'
-        if st.session_state.has_api_key:
-            badges_html += '<span class="badge-pill badge-success">🟢 BYOK Active</span>'
-        else:
-            badges_html += '<span class="badge-pill badge-warning">⚡ Shared Key</span>'
         badges_html += '<span class="badge-pill badge-info">Flash-Lite</span></div>'
         st.markdown(badges_html, unsafe_allow_html=True)
-
-        st.divider()
-
-        # ─── Google Gemini API Key (BYOK) ───────────────────────────
-        st.subheader("🔑 Gemini API Key")
-        has_key = st.session_state.has_api_key
-        masked = st.session_state.masked_api_key
-
-        if has_key:
-            st.success(f"🟢 Active Key: `{masked}`")
-            if st.button("🗑️ Remove / Change Key", use_container_width=True):
-                delete_api_key()
-                st.rerun()
-        else:
-            st.caption("Bring Your Own Key — encrypted with AES-128 at rest for isolated quotas.")
-            user_input_key = st.text_input(
-                "API Key",
-                type="password",
-                placeholder="AIzaSy...",
-                help="Validated with Google and stored securely.",
-                key="input_gemini_key",
-            )
-            if st.button("💾 Save Key", type="primary", use_container_width=True):
-                if user_input_key:
-                    with st.spinner("Validating with Google AI Studio..."):
-                        success, msg = save_api_key(user_input_key)
-                        if success:
-                            st.success(msg)
-                            time.sleep(0.5)
-                            st.rerun()
-                        else:
-                            st.error(f"❌ {msg}")
-                else:
-                    st.warning("Please enter an API key.")
-            st.markdown(
-                "[👉 Get free API key from Google AI Studio](https://aistudio.google.com/apikey)"
-            )
-
-        st.divider()
-
-        # ─── LangSmith Tracing & Observability ───────────────────────
-        st.subheader("🔬 LangSmith Tracing")
-        with st.expander("🛠️ Trace Name & Settings", expanded=st.session_state.get("langsmith_enabled", False)):
-            tracing_on = st.checkbox(
-                "Enable LangSmith Tracing",
-                value=st.session_state.get("langsmith_enabled", False),
-                help="Stream live LLM runs, agent thought graphs, and tool invocations to LangSmith.",
-                key="chk_langsmith_enabled",
-            )
-            st.session_state.langsmith_enabled = tracing_on
-
-            ls_key = st.text_input(
-                "LangSmith API Key",
-                value=st.session_state.get("langsmith_api_key", ""),
-                type="password",
-                placeholder="lsv2_pt_...",
-                help="Starts with lsv2_pt_ from smith.langchain.com (optional if set on server)",
-                key="input_langsmith_key",
-            )
-            st.session_state.langsmith_api_key = ls_key
-
-            ls_project = st.text_input(
-                "Project / Trace Name",
-                value=st.session_state.get("langsmith_project", "genai_chat_project"),
-                placeholder="e.g. genai_chat_project",
-                help="Name of the project dashboard in LangSmith where your traces are recorded.",
-                key="input_langsmith_project",
-            )
-            st.session_state.langsmith_project = ls_project.strip() or "genai_chat_project"
-
-            st.markdown(
-                '<a href="https://smith.langchain.com" target="_blank" style="text-decoration:none;">'
-                '<button style="width:100%; padding:7px 12px; margin-top:8px; border-radius:8px; background:rgba(99,102,241,0.15); '
-                'color:#6366f1; border:1px solid rgba(99,102,241,0.3); font-weight:600; cursor:pointer;">'
-                '📊 Open LangSmith Dashboard ↗'
-                '</button></a>',
-                unsafe_allow_html=True,
-            )
-            st.caption("[👉 Get free API key from LangSmith](https://smith.langchain.com)")
 
         st.divider()
 
@@ -588,6 +464,7 @@ def render_sidebar():
                     try:
                         requests.delete(
                             f"{API_BASE}/sessions/{st.session_state.user_id}/{sess_id}",
+                            headers=_auth_headers(),
                             timeout=4,
                         )
                     except Exception:
@@ -640,7 +517,13 @@ def render_sidebar():
                             "user_id": st.session_state.user_id,
                             "is_shared": str(upload_as_shared).lower(),
                         }
-                        resp = requests.post(f"{API_BASE}/upload", files=files, data=data, timeout=300)
+                        resp = requests.post(
+                            f"{API_BASE}/upload",
+                            headers=_auth_headers(),
+                            files=files,
+                            data=data,
+                            timeout=300,
+                        )
                         if resp.status_code == 200:
                             st.success(f"✅ {resp.json()['message']}")
                             refresh_documents()
@@ -688,6 +571,7 @@ def render_sidebar():
                         try:
                             r = requests.delete(
                                 f"{API_BASE}/documents/{st.session_state.user_id}/{actual}",
+                                headers=_auth_headers(),
                                 timeout=10,
                             )
                             if r.status_code == 200:
@@ -713,6 +597,7 @@ def render_sidebar():
                             try:
                                 r = requests.delete(
                                     f"{API_BASE}/documents/{st.session_state.user_id}/{actual}?is_shared=true",
+                                    headers=_auth_headers(),
                                     timeout=10,
                                 )
                                 if r.status_code == 200:
@@ -738,13 +623,6 @@ def chat_page():
             st.rerun()
 
     st.divider()
-
-    if not st.session_state.has_api_key:
-        st.info(
-            "💡 **Tip: Add Your Personal Gemini API Key**  \n"
-            "To enjoy isolated quotas and higher speed limits, save your Google Gemini API key in the sidebar.  \n"
-            "Free keys can be created in seconds at [Google AI Studio](https://aistudio.google.com/apikey)."
-        )
 
     # Render all messages
     for msg in st.session_state.messages:

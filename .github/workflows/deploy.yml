@@ -1,6 +1,9 @@
 name: CI/CD Pipeline - Test, Build & Deploy
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -40,8 +43,10 @@ jobs:
       - name: Run Pytest
         env:
           PYTHONPATH: "."
-          JWT_SECRET: "ci-test-secret-key-12345"
-          GEMINI_API_KEY: "dummy-test-key"
+          JWT_SECRET: "ci-test-secret-key-minimum-32-bytes"
+          GOOGLE_CLOUD_PROJECT: "ci-test-project"
+          GOOGLE_CLOUD_LOCATION: "us-central1"
+          MODEL_ARMOR_ENABLED: "false"
           DATABASE_URL: "postgresql+asyncpg://postgres:pass@localhost:5432/test"
           REDIS_URL: "redis://localhost:6379"
         run: |
@@ -53,6 +58,7 @@ jobs:
   build-and-push:
     name: 🐳 Build & Push Docker Image
     needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code

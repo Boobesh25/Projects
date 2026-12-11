@@ -89,58 +89,6 @@ class ChatRepository:
             return False, user
 
     @staticmethod
-    async def get_user_api_key(user_id: str) -> str | None:
-        """Fetch and decrypt the user's Google Gemini API key."""
-        from src.config.security import decrypt_api_key
-
-        async with async_session() as session:
-            result = await session.execute(
-                select(User.encrypted_api_key).where(User.id == user_id)
-            )
-            encrypted = result.scalar_one_or_none()
-            if not encrypted:
-                return None
-            return decrypt_api_key(encrypted) or None
-
-    @staticmethod
-    async def set_user_api_key(user_id: str, plain_api_key: str | None) -> None:
-        """Encrypt and store (or clear) the user's Google Gemini API key."""
-        from src.config.security import encrypt_api_key
-
-        encrypted = encrypt_api_key(plain_api_key) if plain_api_key else None
-        async with async_session() as session:
-            # Ensure user exists first
-            result = await session.execute(select(User).where(User.id == user_id))
-            user = result.scalar_one_or_none()
-            if not user:
-                user = User(id=user_id, encrypted_api_key=encrypted)
-                session.add(user)
-            else:
-                await session.execute(
-                    update(User)
-                    .where(User.id == user_id)
-                    .values(encrypted_api_key=encrypted, last_active=datetime.now(timezone.utc))
-                )
-            await session.commit()
-
-    @staticmethod
-    async def get_user_api_key_status(user_id: str) -> tuple[bool, str]:
-        """Return (has_key: bool, masked_key: str) for safe UI display."""
-        from src.config.security import decrypt_api_key, mask_api_key
-
-        async with async_session() as session:
-            result = await session.execute(
-                select(User.encrypted_api_key).where(User.id == user_id)
-            )
-            encrypted = result.scalar_one_or_none()
-            if not encrypted:
-                return False, ""
-            plain = decrypt_api_key(encrypted)
-            if not plain:
-                return False, ""
-            return True, mask_api_key(plain)
-
-    @staticmethod
     async def save_message(
         user_id: str, role: str, content: str, agent_name: str | None = None, session_id: str = "default"
     ) -> ChatMessage:
@@ -247,6 +195,20 @@ class ChatSessionRepo:
                 }
                 for s in sessions
             ]
+
+    @staticmethod
+    async def session_exists(user_id: str, session_id: str) -> bool:
+        """Check whether a chat session exists and belongs to the given user."""
+        from src.database.models import ChatSession
+
+        async with async_session() as session:
+            result = await session.execute(
+                select(ChatSession.id).where(
+                    ChatSession.id == session_id,
+                    ChatSession.user_id == user_id,
+                )
+            )
+            return result.scalar_one_or_none() is not None
 
     @staticmethod
     async def update_title(session_id: str, title: str):
